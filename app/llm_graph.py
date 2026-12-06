@@ -30,10 +30,39 @@ class GraphState(TypedDict, total=False):
     tool_results: list[dict[str, Any]]
     pending_action: dict[str, Any] | None
     error: str | None
+    conversation_history: list[dict[str, str]]
+
+
+MAX_CONVERSATION_MESSAGES = 12
+MAX_HISTORY_MESSAGE_CHARS = 800
+
+
+def normalize_conversation_history(history: list[dict[str, Any]] | None, limit: int = MAX_CONVERSATION_MESSAGES) -> list[dict[str, str]]:
+    """Keep only bounded, plain-text user/assistant context for Gemini."""
+
+    normalized: list[dict[str, str]] = []
+    for item in history or []:
+        if not isinstance(item, dict) or item.get("role") not in {"user", "assistant"}:
+            continue
+        content = str(item.get("content", "")).strip()
+        if not content:
+            continue
+        normalized.append({"role": str(item["role"]), "content": content[:MAX_HISTORY_MESSAGE_CHARS]})
+    return normalized[-limit:]
 
 
 def _json_result(result: dict[str, Any]) -> str:
     return json.dumps(result, ensure_ascii=False, default=str)
+
+
+def _history_messages(history: list[dict[str, str]], human_message: Any, ai_message: Any) -> list[Any]:
+    """Convert bounded UI history into provider-neutral LangChain messages."""
+
+    messages: list[Any] = []
+    for item in history:
+        message_type = human_message if item["role"] == "user" else ai_message
+        messages.append(message_type(content=item["content"]))
+    return messages
 
 
 def _make_llm(config: GeminiConfig):
@@ -105,7 +134,7 @@ def _system_prompt(specialist: str) -> str:
 
 def _classify_node(state: GraphState, config: GeminiConfig) -> GraphState:
     try:
-        from langchain_core.messages import HumanMessage, SystemMessage
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
         from pydantic import BaseModel, Field
     except ImportError as exc:
         raise LLMRuntimeError("LangChain structured-output dependencies are not installed.") from exc
@@ -115,11 +144,14 @@ def _classify_node(state: GraphState, config: GeminiConfig) -> GraphState:
         reason: str = Field(description="Short safe routing reason, not hidden reasoning")
 
     model = _make_llm(config).with_structured_output(Intent)
+    history = normalize_conversation_history(state.get("conversation_history"))
     record_trace(state["session_id"], "llm_intent_classification_start")
     try:
+        messages: list[Any] = [SystemMessage(content="Classify the latest Sahulat request. Conversation history is context only; if the user changes topic, follow the latest message. Support English, Urdu, and Roman Urdu. Choose clarification when required details or intent are ambiguous.")]
+        messages.extend(_history_messages(history, HumanMessage, AIMessage))
+        messages.append(HumanMessage(content=state["message"]))
         intent = model.invoke([
-            SystemMessage(content="Classify the user's request for Sahulat. Return only the structured fields. Support English, Urdu, and Roman Urdu. Choose clarification when required details or intent are ambiguous."),
-            HumanMessage(content=state["message"]),
+            *messages,
         ])
     except Exception as exc:
         record_trace(state["session_id"], "llm_error", stage="intent_classification", exception_type=type(exc).__name__)
@@ -137,10 +169,13 @@ def _specialist_node(state: GraphState, config: GeminiConfig) -> GraphState:
     model = _make_llm(config).bind_tools(_tool_wrappers(state, specialist))
     record_trace(state["session_id"], "llm_specialist_start", specialist=specialist)
     try:
-        from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
     except ImportError as exc:
         raise LLMRuntimeError("LangChain message dependencies are not installed.") from exc
-    messages: list[Any] = [SystemMessage(content=_system_prompt(specialist)), HumanMessage(content=state["message"])]
+    history = normalize_conversation_history(state.get("conversation_history"))
+    messages: list[Any] = [SystemMessage(content=_system_prompt(specialist) + " Conversation history is context only; follow the latest user message when the topic changes and use previous turns to resolve short follow-ups such as an area or pricing question.")]
+    messages.extend(_history_messages(history, HumanMessage, AIMessage))
+    messages.append(HumanMessage(content=state["message"]))
     tool_results: list[dict[str, Any]] = []
     pending_action = None
     for round_number in range(config.max_tool_rounds):
@@ -194,7 +229,14 @@ class LLMOrchestratorAgent:
         self.config = config or load_gemini_config()
         self.graph = _build_graph(self.config)
 
-    def handle(self, message: str, session_id: str = "default", db_path: str | None = None, active_customer_id: str | None = None) -> dict[str, Any]:
+    def handle(
+        self,
+        message: str,
+        session_id: str = "default",
+        db_path: str | None = None,
+        active_customer_id: str | None = None,
+        conversation_history: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(message, str) or not message.strip():
             return {"status": "needs_input", "message": "Please tell me what Sahulat service or policy help you need.", "trace": []}
         record_trace(session_id, "llm_request_received", message_length=len(message))
@@ -202,8 +244,9 @@ class LLMOrchestratorAgent:
         if safety_refusal:
             record_trace(session_id, "llm_guardrail_decision", decision="block", reason="unsafe_or_private_request")
             return {"status": "refused", "message": safety_refusal, "error": "guardrail_blocked", "trace": []}
+        history = normalize_conversation_history(conversation_history)
         try:
-            result = self.graph.invoke({"message": message, "session_id": session_id, "db_path": db_path, "active_customer_id": active_customer_id, "tool_results": []})
+            result = self.graph.invoke({"message": message, "session_id": session_id, "db_path": db_path, "active_customer_id": active_customer_id, "tool_results": [], "conversation_history": history})
         except (LLMConfigurationError, LLMRuntimeError) as exc:
             record_trace(session_id, "llm_execution_error", error_type=type(exc).__name__)
             return {"status": "llm_error", "message": str(exc), "error": type(exc).__name__, "trace": []}

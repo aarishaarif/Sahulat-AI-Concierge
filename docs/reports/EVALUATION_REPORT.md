@@ -25,7 +25,7 @@ Each result records the input, expectation, actual behavior, selected agent, too
 
 ## Test classification
 
-- **Deterministic unit/integration tests:** 36/36 passed via `pytest -q`.
+- **Deterministic unit/integration tests:** 41 passed, 1 skipped via `pytest -q`, including home/health/Roman Urdu follow-up context, topic switching, bounded multi-turn history, and persistent chat-input tests. The skipped test requires the optional `langchain_core` runtime, which is not installed in this environment.
 - **Streamlit AppTest:** customer access gating, navigation entry, explicit Gemini configuration error, and additional route smoke checks passed.
 - **Submission evaluation:** 10/10 deterministic scenarios passed in an isolated temporary database.
 - **Live Gemini evaluation:** not executed. The local `.env` did not provide a verified `GOOGLE_API_KEY`; network/model quota and a browser socket were unavailable.

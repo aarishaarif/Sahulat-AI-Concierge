@@ -22,8 +22,22 @@ class StreamlitFlowTests(unittest.TestCase):
         self.assertTrue(any(item.label == "AI Concierge" for item in app.button))
         next(item for item in app.button if item.label == "AI Concierge").click().run()
         self.assertTrue(any("Gemini is not configured" in item.value for item in app.error))
-        self.assertEqual(len(app.chat_input), 0)
+        self.assertEqual(len(app.chat_input), 1)
+        self.assertEqual(app.chat_input[0].proto.placeholder, "Ask Sahulat anything...")
+        self.assertTrue(any(item.label == "New Chat" for item in app.button))
         self.assertFalse(app.exception)
+
+    def test_chat_input_survives_error_response_and_new_chat(self):
+        app = AppTest.from_file(self.APP_PATH).run()
+        app.text_input[0].set_value("C00001")
+        app.button[0].click().run()
+        next(item for item in app.button if item.label == "AI Concierge").click().run()
+        app.chat_input[0].set_value("Find an electrician near me").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(len(app.chat_input), 1)
+        next(item for item in app.button if item.label == "New Chat").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(len(app.chat_input), 1)
 
 
 if __name__ == "__main__":

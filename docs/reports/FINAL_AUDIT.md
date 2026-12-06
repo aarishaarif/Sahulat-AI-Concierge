@@ -25,7 +25,7 @@ Removed only confirmed generated caches: `__pycache__/`, `app/__pycache__/`, `sc
 
 ## Verification
 
-- `pytest -q`: **36 passed**.
+- `pytest -q`: **41 passed, 1 skipped**; the skipped test requires the optional `langchain_core` runtime.
 - `python scripts/run_submission_evaluation.py`: **10/10 passed (100%)**.
 - `python scripts/smoke_test.py`: verified all clean datasets load without printing row values.
 - PDF validation: both PDFs open as one-page A4 PDF files.

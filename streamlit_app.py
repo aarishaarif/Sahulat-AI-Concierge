@@ -18,6 +18,7 @@ from app.tools import (cancel_booking, check_availability, create_booking, regis
 from app.tracing import read_trace_events
 
 DB_PATH = PROJECT_ROOT / ".sahulat_tools.sqlite3"
+MAX_CHAT_MESSAGES = 12
 NAV_ITEMS = [("Home", "Home"), ("Services", "Services"), ("AI Concierge", "AI Concierge"), ("My Bookings", "My Bookings"), ("Help & Support", "Help & Support")]
 
 
@@ -53,7 +54,16 @@ def _back(fallback: str = "Home") -> None:
 def _logout() -> None:
     for key, value in {"customer_id": "", "messages": [], "booking_selection": None, "pending_booking": None,
                        "pending_cancel": None, "pending_payment": None, "page_history": [], "llm_agent": None,
-                       "llm_error": None, "page": "Welcome"}.items(): st.session_state[key] = value
+                       "llm_error": None, "page": "Welcome", "session_id": f"streamlit-{uuid.uuid4().hex[:10]}"}.items(): st.session_state[key] = value
+
+
+def _new_chat() -> None:
+    """Start a fresh conversation without logging the customer out."""
+
+    st.session_state.messages = []
+    st.session_state.pop("next_prompt", None)
+    st.session_state.session_id = f"streamlit-{uuid.uuid4().hex[:10]}"
+    st.session_state.llm_error = None
 
 
 def _styles() -> None:
@@ -81,6 +91,7 @@ def _styles() -> None:
     div.stButton > button:hover { border-color:var(--emerald); color:var(--emerald); transform:translateY(-1px); }
     div.stButton > button[kind="primary"] { background:var(--emerald); border-color:var(--emerald); color:white; }
     h1, h2, h3 { color:var(--ink); }
+    [data-testid="stChatInput"], [data-testid="stChatInput"] form { width:100%; opacity:1; visibility:visible; }
     @media (max-width:760px) { .block-container { padding:.6rem .8rem 3rem; } .sahulat-nav { overflow-x:auto; } .brand { font-size:1rem; } }
     </style>
     """, unsafe_allow_html=True)
@@ -242,34 +253,70 @@ def _confirmation() -> None:
 
 
 def _llm_agent() -> LLMOrchestratorAgent | None:
-    if st.session_state.llm_agent is not None: return st.session_state.llm_agent
-    if not os.getenv("GOOGLE_API_KEY", "").strip(): st.session_state.llm_error = "Gemini is not configured. Add GOOGLE_API_KEY and GEMINI_MODEL to .env, then restart the app."; return None
-    try: st.session_state.llm_agent = LLMOrchestratorAgent(); return st.session_state.llm_agent
-    except Exception as exc: st.session_state.llm_error = f"Gemini/LangGraph could not start: {type(exc).__name__}."; return None
+    if st.session_state.llm_agent is not None:
+        return st.session_state.llm_agent
+
+    try:
+        st.session_state.llm_agent = LLMOrchestratorAgent()
+        st.session_state.llm_error = None
+        return st.session_state.llm_agent
+
+    except Exception as exc:
+        st.session_state.llm_error = (
+            f"Gemini/LangGraph could not start: {type(exc).__name__}."
+        )
+        return None
+
+def _conversation_history() -> list[dict[str, str]]:
+    """Return bounded plain-text chat context, including specialist handoffs."""
+
+    history: list[dict[str, str]] = []
+    for message in st.session_state.messages[-MAX_CHAT_MESSAGES:]:
+        content = str(message.get("content", "")).strip()
+        result = message.get("result", {})
+        if message.get("role") == "assistant" and result.get("handoff"):
+            content = f"{content}\n(Handled by {result['handoff']}.)"
+        if content:
+            history.append({"role": message.get("role", "user"), "content": content})
+    return history
 
 
 def _ai_concierge() -> None:
     _backbar("Home"); st.title("AI Concierge"); st.caption("Gemini classifies your request and LangGraph routes it to a restricted specialist. Sensitive actions still require deterministic confirmation.")
+    toolbar_left, toolbar_right = st.columns([4, 1])
+    with toolbar_right:
+        if st.button("New Chat", key="new_chat", use_container_width=True):
+            _new_chat()
+            st.rerun()
     agent = _llm_agent()
-    if agent is None: st.error(st.session_state.llm_error); st.code("cp .env.example .env\n# add GOOGLE_API_KEY and GEMINI_MODEL\nstreamlit run streamlit_app.py", language="bash"); return
     suggestions = ["Find an electrician near me", "Mujhe Clifton mein plumber chahiye", "What is the refund policy?"]
     columns = st.columns(3)
     for column, suggestion in zip(columns, suggestions):
         with column:
             if st.button(suggestion, key=f"suggest_{suggestion}", use_container_width=True): st.session_state.next_prompt = suggestion; st.rerun()
-    for message in st.session_state.messages:
+    for message in st.session_state.messages[-MAX_CHAT_MESSAGES:]:
         with st.chat_message(message["role"]):
             st.write(message["content"])
             if message.get("result", {}).get("handoff"): st.caption(f"Handled by {message['result']['handoff']}")
-    prompt = st.session_state.pop("next_prompt", None) or st.chat_input("Ask Sahulat in English, Urdu, or Roman Urdu")
+    typed_prompt = st.chat_input("Ask Sahulat anything...")
+    prompt = st.session_state.pop("next_prompt", None) or typed_prompt
     if prompt:
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("assistant"):
-            with st.status("Gemini is working with the appropriate specialist...", expanded=False): result = agent.handle(prompt, session_id=st.session_state.session_id, db_path=str(DB_PATH), active_customer_id=st.session_state.customer_id)
-            st.write(result.get("message", ""));
-            if result.get("handoff"): st.caption(f"Handled by {result['handoff']}")
-            if result.get("status") == "llm_error": st.error(result["message"])
+            if agent is None:
+                result = {"status": "llm_error", "message": st.session_state.llm_error or "Gemini is not configured."}
+                st.error(result["message"])
+            else:
+                previous_messages = _conversation_history()[:-1]
+                with st.status("Gemini is working with the appropriate specialist...", expanded=False):
+                    result = agent.handle(prompt, session_id=st.session_state.session_id, db_path=str(DB_PATH), active_customer_id=st.session_state.customer_id, conversation_history=previous_messages)
+                st.write(result.get("message", ""))
+                if result.get("handoff"): st.caption(f"Handled by {result['handoff']}")
+                if result.get("status") == "llm_error": st.error(result["message"])
         st.session_state.messages.append({"role": "assistant", "content": result.get("message", ""), "result": result})
+    if agent is None:
+        st.error(st.session_state.llm_error)
+        st.code("cp .env.example .env\n# add GOOGLE_API_KEY and GEMINI_MODEL\nstreamlit run streamlit_app.py", language="bash")
     with st.expander("Agent Activity", expanded=False): st.caption("Sanitized execution events only; hidden model reasoning and personal data are excluded."); st.json(read_trace_events(80))
 
 

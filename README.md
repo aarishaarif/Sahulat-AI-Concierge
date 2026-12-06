@@ -17,6 +17,7 @@ Customers often have to search across disconnected providers, repeat information
 - Home Services, Health Appointments, and Policy & Support specialists.
 - Ownership validation, provider/service relationship checks, quote checks, spend limits, duplicate-payment protection, and prompt-injection/privacy refusal.
 - Sanitized JSONL execution tracing and an in-app Agent Activity panel.
+- Persistent chat input with bounded multi-turn Gemini context, topic switching, Roman Urdu follow-ups, and a New Chat reset.
 
 ## Technology and architecture
 
@@ -71,7 +72,7 @@ python scripts/smoke_test.py
 python scripts/run_submission_evaluation.py
 ```
 
-The current deterministic regression suite passes 36/36 tests. The isolated submission evaluation passes 10/10 scenarios (100%): routing to all three specialists, missing information, unconfirmed booking, confirmed booking, spending-limit rejection, ownership-protected cancellation, Roman Urdu routing, and unsafe-request refusal. See [evaluation/results.json](evaluation/results.json) and [docs/reports/EVALUATION_REPORT.md](docs/reports/EVALUATION_REPORT.md).
+The current deterministic regression suite reports 41 passed and 1 skipped optional LangChain-runtime test, including home/health/Roman Urdu follow-up context, topic switching, chat-input persistence, and bounded conversation-history coverage. The isolated submission evaluation passes 10/10 scenarios (100%): routing to all three specialists, missing information, unconfirmed booking, confirmed booking, spending-limit rejection, ownership-protected cancellation, Roman Urdu routing, and unsafe-request refusal. See [evaluation/results.json](evaluation/results.json) and [docs/reports/EVALUATION_REPORT.md](docs/reports/EVALUATION_REPORT.md).
 
 This is not a live Gemini pass-rate claim. Live Gemini verification requires installed LLM dependencies, a valid API key, network access, model availability, and quota. The local AppTest verifies the explicit configuration-error path when Gemini is unavailable.
 
