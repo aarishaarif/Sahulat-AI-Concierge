@@ -1,0 +1,31 @@
+import unittest
+from pathlib import Path
+
+from streamlit.testing.v1 import AppTest
+
+
+class StreamlitFlowTests(unittest.TestCase):
+    APP_PATH = str(Path(__file__).resolve().parents[1] / "streamlit_app.py")
+
+    def test_welcome_requires_customer_access_before_chat(self):
+        app = AppTest.from_file(self.APP_PATH).run()
+        self.assertEqual(len(app.chat_input), 0)
+        self.assertEqual(app.radio[0].value, "Existing customer")
+        self.assertEqual(app.text_input[0].label, "Customer ID")
+        self.assertFalse(any(item.label == "Customer ID" for item in app.selectbox))
+        self.assertFalse(app.exception)
+
+    def test_existing_customer_reaches_workspace_and_gemini_is_explicitly_configured(self):
+        app = AppTest.from_file(self.APP_PATH).run()
+        app.text_input[0].set_value("C00001")
+        app.button[0].click().run()
+        self.assertTrue(any(item.label == "AI Concierge" for item in app.button))
+        next(item for item in app.button if item.label == "AI Concierge").click().run()
+        self.assertTrue(any("Gemini is not configured" in item.value for item in app.error))
+        self.assertEqual(len(app.chat_input), 0)
+        self.assertFalse(app.exception)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

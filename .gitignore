@@ -1,0 +1,44 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+.streamlit/config.toml
+
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local application state and databases
+*.db
+*.sqlite
+*.sqlite3
+data/*.db
+data/*.sqlite*
+.sahulat_tools.sqlite3
+
+# Logs and generated traces (may contain sensitive content)
+*.log
+logs/
+!logs/
+logs/*
+!logs/TRACE_SAMPLE.jsonl
+traces/
+
+# Submission evidence
+!docs/
+!docs/**
+!evaluation/
+!evaluation/**
+
+# Local tooling and OS files
+.DS_Store
+.idea/
+.vscode/
+

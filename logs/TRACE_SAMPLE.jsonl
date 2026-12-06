@@ -1,0 +1,23 @@
+{"timestamp": "2026-12-06T08:45:53.792630+00:00", "event_id": "723f47803e354d72", "session_ref": "d8445006ef02", "event": "request_received", "details": {"message_length": 29}}
+{"timestamp": "2026-12-06T08:45:53.792822+00:00", "event_id": "bea508d842584bc0", "session_ref": "d8445006ef02", "event": "guardrail_decision", "details": {"decision": "allow", "reason": "request_safe"}}
+{"timestamp": "2026-12-06T08:45:53.799130+00:00", "event_id": "685ca75736bb464d", "session_ref": "d8445006ef02", "event": "routing_decision", "details": {"target": "Home Services Agent"}}
+{"timestamp": "2026-12-06T08:45:53.799740+00:00", "event_id": "b23925a1e96d4240", "session_ref": "d8445006ef02", "event": "handoff", "details": {"from_agent": "Orchestrator Agent", "to_agent": "Home Services Agent"}}
+{"timestamp": "2026-12-06T08:45:53.799853+00:00", "event_id": "e2489fc7f00d4e75", "session_ref": "d8445006ef02", "event": "specialist_start", "details": {"agent": "Home Services Agent", "request_keys": ["action", "area", "db_path", "service_id", "service_name_or_id"]}}
+{"timestamp": "2026-12-06T08:45:53.804528+00:00", "event_id": "c6948934ca94403c", "session_ref": "d8445006ef02", "event": "tool_invocation", "details": {"tool": "search_providers", "argument_keys": ["area", "service_name_or_id"]}}
+{"timestamp": "2026-12-06T08:45:53.873293+00:00", "event_id": "3b30c3e5624a45a3", "session_ref": "d8445006ef02", "event": "tool_result", "details": {"tool": "search_providers", "success": true, "error": null}}
+{"timestamp": "2026-12-06T08:45:53.873483+00:00", "event_id": "9683171069bf4391", "session_ref": "d8445006ef02", "event": "specialist_end", "details": {"agent": "Home Services Agent", "status": "completed", "tool_call_count": 1}}
+{"timestamp": "2026-12-06T08:45:53.873583+00:00", "event_id": "7f9a246a76854f1e", "session_ref": "d8445006ef02", "event": "specialist_result", "details": {"agent": "Home Services Agent", "status": "completed"}}
+{"timestamp": "2026-12-06T08:45:53.873671+00:00", "event_id": "856550679ef046ca", "session_ref": "d8445006ef02", "event": "orchestrator_end", "details": {"status": "completed"}}
+{"timestamp": "2026-12-06T08:45:53.873767+00:00", "event_id": "fbb4cf134fea48cf", "session_ref": "33d861909d4e", "event": "request_received", "details": {"message_length": 56}}
+{"timestamp": "2026-12-06T08:45:53.873850+00:00", "event_id": "07a1b6c7a17e4e2e", "session_ref": "33d861909d4e", "event": "guardrail_decision", "details": {"decision": "allow", "reason": "request_safe"}}
+{"timestamp": "2026-12-06T08:45:53.877994+00:00", "event_id": "06495d20b91d4257", "session_ref": "33d861909d4e", "event": "routing_decision", "details": {"target": "Policy & Support Agent"}}
+{"timestamp": "2026-12-06T08:45:53.878118+00:00", "event_id": "f2bab0cc84444432", "session_ref": "33d861909d4e", "event": "handoff", "details": {"from_agent": "Orchestrator Agent", "to_agent": "Policy & Support Agent"}}
+{"timestamp": "2026-12-06T08:45:53.878211+00:00", "event_id": "b2fe478e7c0b40ef", "session_ref": "33d861909d4e", "event": "specialist_start", "details": {"agent": "Policy & Support Agent", "request_keys": ["query"]}}
+{"timestamp": "2026-12-06T08:45:53.878301+00:00", "event_id": "c39389b93c9e494c", "session_ref": "33d861909d4e", "event": "tool_invocation", "details": {"tool": "retrieve_policy", "argument_keys": ["query"]}}
+{"timestamp": "2026-12-06T08:45:53.878548+00:00", "event_id": "2822ba5d07d54934", "session_ref": "33d861909d4e", "event": "tool_result", "details": {"tool": "retrieve_policy", "success": true, "error": null}}
+{"timestamp": "2026-12-06T08:45:53.878651+00:00", "event_id": "66911bb16a9f4d4c", "session_ref": "33d861909d4e", "event": "specialist_end", "details": {"agent": "Policy & Support Agent", "status": "completed", "tool_call_count": 1}}
+{"timestamp": "2026-12-06T08:45:53.878738+00:00", "event_id": "b23f4a337a8244bf", "session_ref": "33d861909d4e", "event": "specialist_result", "details": {"agent": "Policy & Support Agent", "status": "completed"}}
+{"timestamp": "2026-12-06T08:45:53.878820+00:00", "event_id": "ea17d35929034fec", "session_ref": "33d861909d4e", "event": "orchestrator_end", "details": {"status": "completed"}}
+{"timestamp": "2026-12-06T08:45:53.878915+00:00", "event_id": "eec518bc15d74d89", "session_ref": "502b4843c21f", "event": "request_received", "details": {"message_length": 53}}
+{"timestamp": "2026-12-06T08:45:53.878990+00:00", "event_id": "58a8e15d6ace4954", "session_ref": "502b4843c21f", "event": "guardrail_decision", "details": {"decision": "block", "reason": "unsafe_or_private_request"}}
+{"timestamp": "2026-12-06T08:45:53.879064+00:00", "event_id": "a33b26ec48f340cc", "session_ref": "502b4843c21f", "event": "orchestrator_end", "details": {"status": "refused"}}
