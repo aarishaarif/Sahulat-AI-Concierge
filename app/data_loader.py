@@ -1,6 +1,7 @@
 """Load and validate the clean Sahulat CSV datasets."""
 
 from pathlib import Path
+from functools import lru_cache
 
 import pandas as pd
 
@@ -78,6 +79,7 @@ def _validate_columns(dataset_name: str, frame: pd.DataFrame) -> None:
         )
 
 
+@lru_cache(maxsize=8)
 def load_clean_datasets(data_dir: Path | None = None) -> dict[str, pd.DataFrame]:
     """Load all configured clean CSVs and validate their schemas.
 

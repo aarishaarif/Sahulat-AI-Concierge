@@ -1,6 +1,6 @@
 # Sahulat AI Concierge
 
-Sahulat is a data-backed, safety-conscious service concierge for home services, health appointments, and policy support. It combines a Streamlit customer experience with Gemini/LangGraph routing, restricted specialist tools, SQLite persistence, and deterministic confirmation guardrails.
+Sahulat is a data-backed, safety-conscious service concierge for home services, health appointments, and policy support. It combines a Streamlit customer experience with provider-neutral LangGraph routing, restricted specialist tools, SQLite persistence, and deterministic confirmation guardrails.
 
 ## Problem and solution
 
@@ -13,19 +13,19 @@ Customers often have to search across disconnected providers, repeat information
 - Guided booking, review, explicit confirmation, cancellation, and simulated payment.
 - Customer registration with optional email/phone and duplicate detection.
 - Session context for area/language and conversation memory for the deterministic orchestrator.
-- Gemini intent classification and LangGraph specialist tool calling when configured.
+- Groq-primary intent classification and LangGraph specialist tool calling, with optional Gemini or hybrid routing.
 - Home Services, Health Appointments, and Policy & Support specialists.
 - Ownership validation, provider/service relationship checks, quote checks, spend limits, duplicate-payment protection, and prompt-injection/privacy refusal.
 - Sanitized JSONL execution tracing and an in-app Agent Activity panel.
-- Persistent chat input with bounded multi-turn Gemini context, topic switching, Roman Urdu follow-ups, and a New Chat reset.
+- Persistent chat input with bounded multi-turn context, topic switching, Roman Urdu follow-ups, provider fallback, and a New Chat reset.
 
 ## Technology and architecture
 
-Python, Streamlit, Pandas, SQLite, LangGraph, LangChain Core, `langchain-google-genai`, Pydantic, and the supplied CSV/XLSX/JSON data pack. The actual architecture is documented in [docs/diagrams/ARCHITECTURE.md](docs/diagrams/ARCHITECTURE.md), with rendered [SVG](docs/diagrams/ARCHITECTURE.svg) and [PNG](docs/diagrams/ARCHITECTURE.png) diagrams.
+Python, Streamlit, Pandas, SQLite, LangGraph, LangChain Core, `langchain-groq`, `langchain-google-genai`, Pydantic, and the supplied CSV/XLSX/JSON data pack. The actual architecture is documented in [docs/diagrams/ARCHITECTURE.md](docs/diagrams/ARCHITECTURE.md).
 
 The live AI path is:
 
-`Customer → Streamlit → Gemini structured intent → LangGraph → specialist → allow-listed tool → deterministic backend/guardrail → response`
+`Customer → Streamlit → selected provider structured intent → LangGraph → specialist → allow-listed tool → deterministic backend/guardrail → selected provider response`
 
 The original deterministic `OrchestratorAgent` remains available for regression evaluation and is the source of truth for business rules. Gemini never receives direct commit authority for booking, cancellation, or payment.
 
@@ -54,7 +54,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Set `GOOGLE_API_KEY` to a real key only in the local, ignored `.env` file. Configure `GEMINI_MODEL`, `GEMINI_TEMPERATURE`, and `GEMINI_MAX_TOOL_ROUNDS` as needed. The default model in `.env.example` must be verified against the account before a live demo.
+The recommended mode is Groq-only. Set `GROQ_API_KEY` and optionally `GROQ_MODEL` in the local, ignored `.env` file. `openai/gpt-oss-20b` is the default because Groq documents it for tool use and structured outputs. Gemini-only mode uses `GOOGLE_API_KEY`; hybrid mode uses explicit `INTENT_PROVIDER`, `CHAT_PROVIDER`, `SPECIALIST_PROVIDER`, and optional `FALLBACK_PROVIDER`. All provider keys are also supported as Streamlit Cloud Secrets with the same names. See `.env.example` for the complete configuration and timeout/retry controls.
 
 ## Run the application
 
@@ -74,7 +74,7 @@ python scripts/run_submission_evaluation.py
 
 The current deterministic regression suite reports 41 passed and 1 skipped optional LangChain-runtime test, including home/health/Roman Urdu follow-up context, topic switching, chat-input persistence, and bounded conversation-history coverage. The isolated submission evaluation passes 10/10 scenarios (100%): routing to all three specialists, missing information, unconfirmed booking, confirmed booking, spending-limit rejection, ownership-protected cancellation, Roman Urdu routing, and unsafe-request refusal. See [evaluation/results.json](evaluation/results.json) and [docs/reports/EVALUATION_REPORT.md](docs/reports/EVALUATION_REPORT.md).
 
-This is not a live Gemini pass-rate claim. Live Gemini verification requires installed LLM dependencies, a valid API key, network access, model availability, and quota. The local AppTest verifies the explicit configuration-error path when Gemini is unavailable.
+Run `python scripts/verify_llm_providers.py` for bounded live checks of basic chat, structured output, and tool-call generation. This script reports provider availability without printing credentials. The deterministic suite and mocked provider-mode tests are separate from live API results. Current live verification is documented in [docs/reports/PLATFORM_UPGRADE_CHUNK2.md](docs/reports/PLATFORM_UPGRADE_CHUNK2.md).
 
 ## Security and guardrails
 
@@ -101,4 +101,4 @@ AI coding assistance was used for implementation refinement, repository document
 
 ## Current limitations and future work
 
-Production authentication, deployment configuration, live-model observability, and a real payment provider are outside this hackathon implementation. Future work should add secure identity, role-based authorization, deployment secrets management, model evaluation with a configured Gemini account, and accessibility/browser automation testing.
+Production authentication, deployment configuration, token-level streaming, and a real payment provider are outside this platform chunk. Future work should add secure identity, role-based authorization, deployment secrets management, model evaluation with a healthy Gemini account, and accessibility/browser automation testing.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import re
+from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -147,6 +148,12 @@ def _open_database(db_path: str | Path | None) -> sqlite3.Connection:
         """
     )
     ensure_guardrail_tables(connection)
+    connection.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_app_bookings_customer ON app_bookings(customer_id);
+        CREATE INDEX IF NOT EXISTS idx_app_bookings_provider_slot ON app_bookings(provider_id, scheduled_date, slot);
+        CREATE INDEX IF NOT EXISTS idx_booking_overrides_booking ON booking_status_overrides(booking_id);
+        CREATE INDEX IF NOT EXISTS idx_payments_booking ON simulated_payments(booking_id);
+    """)
     connection.commit()
     return connection
 
@@ -680,7 +687,7 @@ def retrieve_policy(query: str) -> dict[str, Any]:
     if not query:
         return _result(False, "A policy question is required.", error="missing_query")
     try:
-        faq_text = FAQ_PATH.read_text(encoding="utf-8")
+        faq_text = _cached_faq_text()
     except OSError as exc:
         return _result(False, "The policy FAQ could not be read.", error=f"faq_read_error: {exc}")
 
@@ -695,6 +702,11 @@ def retrieve_policy(query: str) -> dict[str, Any]:
     if not matched:
         return _result(True, "The FAQ does not specify an answer to that question.", data={"answer": "The FAQ does not specify an answer to that question.", "source": "sahulat_policies_faq.md"})
     return _result(True, "Answer found in the Sahulat policy FAQ.", data={"answer": " ".join(matched), "source": "sahulat_policies_faq.md"})
+
+
+@lru_cache(maxsize=1)
+def _cached_faq_text() -> str:
+    return FAQ_PATH.read_text(encoding="utf-8")
 
 
 @traced_tool("simulate_wallet_charge")

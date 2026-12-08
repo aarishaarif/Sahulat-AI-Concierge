@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -26,6 +27,7 @@ def _init_state() -> None:
     defaults = {"session_id": f"streamlit-{uuid.uuid4().hex[:10]}", "page": "Welcome", "page_history": [],
                 "customer_id": "", "messages": [], "booking_selection": None, "pending_booking": None,
                 "pending_cancel": None, "pending_payment": None, "llm_agent": None, "llm_error": None,
+                "last_request_key": None, "last_request_at": 0.0,
                 "selected_category": "Home Services", "selected_service_id": None, "selected_area": None}
     for key, value in defaults.items():
         if key not in st.session_state: st.session_state[key] = value
@@ -54,7 +56,8 @@ def _back(fallback: str = "Home") -> None:
 def _logout() -> None:
     for key, value in {"customer_id": "", "messages": [], "booking_selection": None, "pending_booking": None,
                        "pending_cancel": None, "pending_payment": None, "page_history": [], "llm_agent": None,
-                       "llm_error": None, "page": "Welcome", "session_id": f"streamlit-{uuid.uuid4().hex[:10]}"}.items(): st.session_state[key] = value
+                       "llm_error": None, "last_request_key": None, "last_request_at": 0.0,
+                       "page": "Welcome", "session_id": f"streamlit-{uuid.uuid4().hex[:10]}"}.items(): st.session_state[key] = value
 
 
 def _new_chat() -> None:
@@ -170,6 +173,7 @@ def _home() -> None:
     if st.button("Ask AI Concierge", type="primary", use_container_width=True): _route("AI Concierge")
 
 
+@st.cache_data(show_spinner=False)
 def _service_data():
     return (pd.read_csv(DATA_DIR / "services.csv"), pd.read_csv(DATA_DIR / "providers.csv"), pd.read_csv(DATA_DIR / "provider_availability.csv"))
 
@@ -262,9 +266,7 @@ def _llm_agent() -> LLMOrchestratorAgent | None:
         return st.session_state.llm_agent
 
     except Exception as exc:
-        st.session_state.llm_error = (
-            f"Gemini/LangGraph could not start: {type(exc).__name__}."
-        )
+        st.session_state.llm_error = "The AI service is not configured. Add a Groq or Gemini API key to continue."
         return None
 
 def _conversation_history() -> list[dict[str, str]]:
@@ -287,7 +289,6 @@ def _ai_concierge() -> None:
     with toolbar_right:
         if st.button("New Chat", key="new_chat", use_container_width=True):
             _new_chat()
-            st.rerun()
     agent = _llm_agent()
     suggestions = ["Find an electrician near me", "Mujhe Clifton mein plumber chahiye", "What is the refund policy?"]
     columns = st.columns(3)
@@ -301,6 +302,13 @@ def _ai_concierge() -> None:
     typed_prompt = st.chat_input("Ask Sahulat anything...")
     prompt = st.session_state.pop("next_prompt", None) or typed_prompt
     if prompt:
+        request_key = prompt.strip().casefold()
+        now = time.monotonic()
+        if request_key == st.session_state.last_request_key and now - st.session_state.last_request_at < 10:
+            st.info("That request is already being processed. Please wait for its response.")
+            return
+        st.session_state.last_request_key = request_key
+        st.session_state.last_request_at = now
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("assistant"):
             if agent is None:
@@ -308,16 +316,28 @@ def _ai_concierge() -> None:
                 st.error(result["message"])
             else:
                 previous_messages = _conversation_history()[:-1]
-                with st.status("Gemini is working with the appropriate specialist...", expanded=False):
-                    result = agent.handle(prompt, session_id=st.session_state.session_id, db_path=str(DB_PATH), active_customer_id=st.session_state.customer_id, conversation_history=previous_messages)
+                with st.status("Gemini is working with the appropriate specialist...", expanded=False) as progress:
+                    result = agent.handle(prompt, session_id=st.session_state.session_id, db_path=str(DB_PATH), active_customer_id=st.session_state.customer_id, conversation_history=previous_messages,
+                                          previous_specialist=(st.session_state.messages[-2].get("result", {}).get("handoff") if len(st.session_state.messages) >= 2 else None),
+                                          progress_callback=lambda text: progress.update(label=text))
                 st.write(result.get("message", ""))
                 if result.get("handoff"): st.caption(f"Handled by {result['handoff']}")
                 if result.get("status") == "llm_error": st.error(result["message"])
         st.session_state.messages.append({"role": "assistant", "content": result.get("message", ""), "result": result})
     if agent is None:
         st.error(st.session_state.llm_error)
-        st.code("cp .env.example .env\n# add GOOGLE_API_KEY and GEMINI_MODEL\nstreamlit run streamlit_app.py", language="bash")
-    with st.expander("Agent Activity", expanded=False): st.caption("Sanitized execution events only; hidden model reasoning and personal data are excluded."); st.json(read_trace_events(80))
+        st.code("cp .env.example .env\n# add GROQ_API_KEY (or GOOGLE_API_KEY)\nstreamlit run streamlit_app.py", language="bash")
+    with st.expander("Agent Activity", expanded=False):
+        st.caption("Sanitized execution events only; hidden model reasoning and personal data are excluded.")
+        recent_events = read_trace_events(80)
+        st.json(recent_events)
+        latest_session_ref = recent_events[-1].get("session_ref") if recent_events else None
+        metrics = [event["details"] for event in recent_events
+                   if event.get("event") == "llm_request_metrics"
+                   and event.get("session_ref") == latest_session_ref]
+        if metrics:
+            st.caption("Latest request metrics")
+            st.json(metrics[-1])
 
 
 def _bookings() -> None:

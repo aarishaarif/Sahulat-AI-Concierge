@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from functools import wraps
@@ -82,6 +83,7 @@ def traced_tool(tool_name: str) -> Callable:
             trace_session_id = kwargs.pop("_trace_session_id", None)
             session_id = trace_session_id or kwargs.get("session_id", "default")
             record_trace(session_id, "tool_invocation", tool=tool_name, argument_keys=sorted(kwargs.keys()))
+            started = time.perf_counter()
             try:
                 result = function(*args, **kwargs)
             except Exception as exc:
@@ -93,6 +95,7 @@ def traced_tool(tool_name: str) -> Callable:
                 tool=tool_name,
                 success=bool(result.get("success")) if isinstance(result, dict) else False,
                 error=result.get("error") if isinstance(result, dict) and not result.get("success") else None,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
             )
             return result
 

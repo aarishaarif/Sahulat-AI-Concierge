@@ -8,10 +8,15 @@ SQLite tools remain the only commit boundary.
 from __future__ import annotations
 
 import json
+import time
+from functools import lru_cache
 from typing import Any, Callable, TypedDict
 
 from app.guardrails import evaluate_message_safety, prepare_booking_action, prepare_cancellation_action
-from app.llm_config import GeminiConfig, LLMConfigurationError, load_gemini_config
+from app.llm_config import GeminiConfig, LLMConfigurationError, load_llm_config
+from app.llm_runtime import (circuit_allows, is_transient_provider_error,
+                             make_chat_model, mark_provider_failure,
+                             mark_provider_success, provider_model, provider_order)
 from app.tools import check_availability, retrieve_policy, search_providers
 from app.tracing import record_trace
 
@@ -31,6 +36,10 @@ class GraphState(TypedDict, total=False):
     pending_action: dict[str, Any] | None
     error: str | None
     conversation_history: list[dict[str, str]]
+    previous_specialist: str | None
+    metrics: dict[str, Any]
+    progress_callback: Callable[[str], None] | None
+    request_started: float
 
 
 MAX_CONVERSATION_MESSAGES = 12
@@ -65,20 +74,36 @@ def _history_messages(history: list[dict[str, str]], human_message: Any, ai_mess
     return messages
 
 
-def _make_llm(config: GeminiConfig):
+@lru_cache(maxsize=8)
+def _make_llm(config: GeminiConfig, provider: str | None = None):
+    selected = provider or config.provider
     try:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-    except ImportError as exc:
-        raise LLMRuntimeError("langchain-google-genai is not installed. Install requirements.txt first.") from exc
-    try:
-        return ChatGoogleGenerativeAI(
-            model=config.model,
-            google_api_key=config.api_key,
-            temperature=config.temperature,
-            max_retries=2,
-        )
+        return make_chat_model(config, selected)
     except Exception as exc:
-        raise LLMRuntimeError(f"Gemini client could not be initialized: {type(exc).__name__}") from exc
+        raise LLMRuntimeError(f"{selected.title()} client could not be initialized: {type(exc).__name__}") from exc
+
+
+def _structured_model(model: Any, provider: str, schema: Any) -> Any:
+    if provider == "groq":
+        try:
+            return model.with_structured_output(schema, method="json_schema")
+        except TypeError:
+            return model.with_structured_output(schema)
+    return model.with_structured_output(schema)
+
+
+def _provider_failure_message(config: GeminiConfig, attempted: list[str]) -> str:
+    if len(attempted) > 1:
+        return "Sahulat's AI providers are temporarily unavailable. Please try again shortly."
+    return f"{attempted[0].title()} is temporarily unavailable. Please try again shortly."
+
+
+def _record_failure_metric(state: GraphState, exc: BaseException) -> None:
+    text = f"{type(exc).__name__} {exc}".lower()
+    if any(term in text for term in ("429", "rate limit", "quota")):
+        _metric(state, "rate_limit_events", state.get("metrics", {}).get("rate_limit_events", 0) + 1)
+    if any(term in text for term in ("timeout", "deadlineexceeded", "readtimeout")):
+        _metric(state, "timeout_events", state.get("metrics", {}).get("timeout_events", 0) + 1)
 
 
 def _tool_wrappers(state: GraphState, specialist: str) -> list[Any]:
@@ -123,6 +148,32 @@ def _tool_wrappers(state: GraphState, specialist: str) -> list[Any]:
     return tools
 
 
+def _progress(state: GraphState, text: str) -> None:
+    callback = state.get("progress_callback")
+    if callback:
+        callback(text)
+
+
+def _metric(state: GraphState, key: str, value: Any = 1) -> None:
+    state.setdefault("metrics", {})[key] = value
+
+
+def _deadline_check(state: GraphState, started: float, config: GeminiConfig) -> None:
+    if time.perf_counter() - started >= config.overall_timeout_seconds:
+        _metric(state, "timeout_events", state.get("metrics", {}).get("timeout_events", 0) + 1)
+        raise LLMRuntimeError("Sahulat could not complete this request within the response deadline. Please try again.")
+
+
+def _is_follow_up(message: str, previous_specialist: str | None) -> bool:
+    if not previous_specialist or previous_specialist not in {"home_services", "health_appointments", "policy_support"}:
+        return False
+    text = message.lower().strip()
+    topic_switch = ("policy" in text or "refund" in text or "payment" in text or "cancel" in text
+                    or "doctor" in text or "clinic" in text or "hospital" in text
+                    or "electrician" in text or "plumber" in text or "clean" in text)
+    return len(text) <= 80 and not topic_switch
+
+
 def _system_prompt(specialist: str) -> str:
     prompts = {
         "home_services": "You are Sahulat's Home Services specialist. Search only real providers and slots. Never invent data. Prepare booking or cancellation confirmation but never claim a commit.",
@@ -143,19 +194,60 @@ def _classify_node(state: GraphState, config: GeminiConfig) -> GraphState:
         specialist: str = Field(description="One of home_services, health_appointments, policy_support, clarification, refusal")
         reason: str = Field(description="Short safe routing reason, not hidden reasoning")
 
-    model = _make_llm(config).with_structured_output(Intent)
+    if _is_follow_up(state["message"], state.get("previous_specialist")):
+        specialist = state["previous_specialist"]
+        record_trace(state["session_id"], "llm_intent_reused", specialist=specialist)
+        _progress(state, "Continuing with the current specialist…")
+        return {**state, "specialist": specialist}
     history = normalize_conversation_history(state.get("conversation_history"))
     record_trace(state["session_id"], "llm_intent_classification_start")
-    try:
-        messages: list[Any] = [SystemMessage(content="Classify the latest Sahulat request. Conversation history is context only; if the user changes topic, follow the latest message. Support English, Urdu, and Roman Urdu. Choose clarification when required details or intent are ambiguous.")]
-        messages.extend(_history_messages(history, HumanMessage, AIMessage))
-        messages.append(HumanMessage(content=state["message"]))
-        intent = model.invoke([
-            *messages,
-        ])
-    except Exception as exc:
-        record_trace(state["session_id"], "llm_error", stage="intent_classification", exception_type=type(exc).__name__)
-        raise LLMRuntimeError(f"Gemini intent classification failed: {type(exc).__name__}") from exc
+    _progress(state, "Classifying your request…")
+    started = time.perf_counter()
+    messages: list[Any] = [SystemMessage(content="Classify the latest Sahulat request. Conversation history is context only; if the user changes topic, follow the latest message. Support English, Urdu, and Roman Urdu. Choose clarification when required details or intent are ambiguous.")]
+    messages.extend(_history_messages(history, HumanMessage, AIMessage))
+    messages.append(HumanMessage(content=state["message"]))
+    attempted: list[str] = []
+    last_exc: Exception | None = None
+    providers = provider_order(config, config.intent_provider)
+    structured_recovery_used = False
+    for provider in providers:
+        _deadline_check(state, state.get("request_started", time.perf_counter()), config)
+        attempted.append(provider)
+        try:
+            model = _structured_model(_make_llm(config, provider), provider, Intent)
+            invoke_messages = messages
+            if structured_recovery_used:
+                invoke_messages = [*messages, SystemMessage(content="Return only the requested schema. The specialist field must be exactly one allowed value; do not return prose or markdown.")]
+            intent = model.invoke(invoke_messages)
+            _metric(state, "llm_calls", state.get("metrics", {}).get("llm_calls", 0) + 1)
+            _metric(state, "intent_duration_ms", round((time.perf_counter() - started) * 1000, 2))
+            _metric(state, "actual_provider", provider)
+            _metric(state, "model", provider_model(config, provider))
+            if provider != config.intent_provider:
+                _metric(state, "fallback_events", state.get("metrics", {}).get("fallback_events", 0) + 1)
+            mark_provider_success(provider)
+            break
+        except Exception as exc:
+            last_exc = exc
+            _record_failure_metric(state, exc)
+            # Groq's strict schema endpoint can occasionally return a valid
+            # response that LangChain's parser rejects. Allow one bounded
+            # recovery call before reporting provider failure.
+            if type(exc).__name__ == "OutputParserException" and not structured_recovery_used:
+                _metric(state, "llm_calls", state.get("metrics", {}).get("llm_calls", 0) + 1)
+                structured_recovery_used = True
+                providers.append(provider)
+                _metric(state, "retry_count", state.get("metrics", {}).get("retry_count", 0) + 1)
+                record_trace(state["session_id"], "llm_structured_output_recovery", provider=provider)
+                continue
+            mark_provider_failure(provider)
+            record_trace(state["session_id"], "llm_provider_failure", stage="intent_classification", provider=provider, error_type=type(exc).__name__)
+            if not is_transient_provider_error(exc) or provider == attempted[-1] and len(provider_order(config, config.intent_provider)) == 1:
+                break
+    else:
+        intent = None
+    if last_exc is not None and "intent" not in locals():
+        raise LLMRuntimeError(_provider_failure_message(config, attempted)) from last_exc
     if intent.specialist not in {"home_services", "health_appointments", "policy_support", "clarification", "refusal"}:
         raise LLMRuntimeError("Gemini returned an invalid specialist classification.")
     record_trace(state["session_id"], "llm_intent_classification_result", specialist=intent.specialist)
@@ -166,7 +258,9 @@ def _specialist_node(state: GraphState, config: GeminiConfig) -> GraphState:
     specialist = state["specialist"]
     if specialist in {"clarification", "refusal"}:
         return {**state, "response": "Please clarify whether you need a home service, health appointment, or policy/support help." if specialist == "clarification" else "I can only help with Sahulat services, appointments, policies, and simulated payments."}
-    model = _make_llm(config).bind_tools(_tool_wrappers(state, specialist))
+    _progress(state, f"Working with {specialist.replace('_', ' ')}…")
+    tools = _tool_wrappers(state, specialist)
+    available = {tool.name: tool for tool in tools}
     record_trace(state["session_id"], "llm_specialist_start", specialist=specialist)
     try:
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -178,25 +272,58 @@ def _specialist_node(state: GraphState, config: GeminiConfig) -> GraphState:
     messages.append(HumanMessage(content=state["message"]))
     tool_results: list[dict[str, Any]] = []
     pending_action = None
+    seen_tool_calls: set[str] = set()
     for round_number in range(config.max_tool_rounds):
-        try:
-            response = model.invoke(messages)
-        except Exception as exc:
-            record_trace(state["session_id"], "llm_error", stage="specialist", exception_type=type(exc).__name__)
-            raise LLMRuntimeError(f"Gemini specialist execution failed: {type(exc).__name__}") from exc
-        messages.append(response)
+        _deadline_check(state, state.get("request_started", time.perf_counter()), config)
+        call_started = time.perf_counter()
+        response = None
+        attempted: list[str] = []
+        last_exc: Exception | None = None
+        preferred = config.specialist_provider
+        for provider in provider_order(config, preferred):
+            _deadline_check(state, state.get("request_started", time.perf_counter()), config)
+            attempted.append(provider)
+            try:
+                model = _make_llm(config, provider).bind_tools(tools)
+                response = model.invoke(messages)
+                _metric(state, "llm_calls", state.get("metrics", {}).get("llm_calls", 0) + 1)
+                _metric(state, "specialist_duration_ms", round(state.get("metrics", {}).get("specialist_duration_ms", 0) + (time.perf_counter() - call_started) * 1000, 2))
+                _metric(state, "actual_provider", provider)
+                _metric(state, "model", provider_model(config, provider))
+                if provider != preferred:
+                    _metric(state, "fallback_events", state.get("metrics", {}).get("fallback_events", 0) + 1)
+                mark_provider_success(provider)
+                break
+            except Exception as exc:
+                last_exc = exc
+                _record_failure_metric(state, exc)
+                mark_provider_failure(provider)
+                record_trace(state["session_id"], "llm_provider_failure", stage="specialist", provider=provider, error_type=type(exc).__name__)
+                if not is_transient_provider_error(exc):
+                    break
+        if response is None:
+            raise LLMRuntimeError(_provider_failure_message(config, attempted)) from last_exc
         tool_calls = getattr(response, "tool_calls", []) or []
+        _metric(state, "tool_call_count", state.get("metrics", {}).get("tool_call_count", 0) + len(tool_calls))
         record_trace(state["session_id"], "llm_tool_selection", specialist=specialist, call_count=len(tool_calls), round=round_number + 1)
         if not tool_calls:
             return {**state, "response": response.content or "I could not produce a response.", "tool_results": tool_results, "pending_action": pending_action}
+        messages.append(response)
         for call in tool_calls:
             name = call.get("name", "")
             arguments = call.get("args", {})
-            available = {tool.name: tool for tool in _tool_wrappers(state, specialist)}
             tool = available.get(name)
             if tool is None:
                 raise LLMRuntimeError(f"Gemini requested a tool outside the specialist allow-list: {name}")
+            fingerprint = json.dumps([name, arguments], sort_keys=True, default=str)
+            if fingerprint in seen_tool_calls:
+                record_trace(state["session_id"], "llm_duplicate_tool_call_skipped", tool=name)
+                continue
+            seen_tool_calls.add(fingerprint)
+            _progress(state, f"Checking {name.replace('_', ' ')}…")
+            tool_started = time.perf_counter()
             result_text = tool.invoke(arguments)
+            _metric(state, "tool_duration_ms", round(state.get("metrics", {}).get("tool_duration_ms", 0) + (time.perf_counter() - tool_started) * 1000, 2))
             try:
                 parsed = json.loads(result_text)
             except json.JSONDecodeError:
@@ -226,7 +353,7 @@ class LLMOrchestratorAgent:
     """Explicit Gemini/LangGraph entry point; never silently falls back."""
 
     def __init__(self, config: GeminiConfig | None = None):
-        self.config = config or load_gemini_config()
+        self.config = config or load_llm_config()
         self.graph = _build_graph(self.config)
 
     def handle(
@@ -236,6 +363,8 @@ class LLMOrchestratorAgent:
         db_path: str | None = None,
         active_customer_id: str | None = None,
         conversation_history: list[dict[str, Any]] | None = None,
+        previous_specialist: str | None = None,
+        progress_callback: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(message, str) or not message.strip():
             return {"status": "needs_input", "message": "Please tell me what Sahulat service or policy help you need.", "trace": []}
@@ -245,11 +374,33 @@ class LLMOrchestratorAgent:
             record_trace(session_id, "llm_guardrail_decision", decision="block", reason="unsafe_or_private_request")
             return {"status": "refused", "message": safety_refusal, "error": "guardrail_blocked", "trace": []}
         history = normalize_conversation_history(conversation_history)
+        request_started = time.perf_counter()
+        configured_provider = getattr(getattr(self, "config", None), "intent_provider", "gemini")
+        state: GraphState = {
+            "message": message, "session_id": session_id, "db_path": db_path,
+            "active_customer_id": active_customer_id, "tool_results": [],
+            "conversation_history": history, "previous_specialist": previous_specialist,
+            "metrics": {"primary_provider": configured_provider, "llm_calls": 0, "retry_count": 0,
+                        "tool_call_count": 0, "fallback_events": 0, "timeout_events": 0,
+                        "rate_limit_events": 0, "execution_status": "running"},
+            "progress_callback": progress_callback, "request_started": request_started,
+        }
         try:
-            result = self.graph.invoke({"message": message, "session_id": session_id, "db_path": db_path, "active_customer_id": active_customer_id, "tool_results": [], "conversation_history": history})
+            result = self.graph.invoke(state)
         except (LLMConfigurationError, LLMRuntimeError) as exc:
             record_trace(session_id, "llm_execution_error", error_type=type(exc).__name__)
-            return {"status": "llm_error", "message": str(exc), "error": type(exc).__name__, "trace": []}
+            result = {"status": "llm_error", "message": str(exc), "error": type(exc).__name__, "trace": []}
+        except Exception as exc:
+            record_trace(session_id, "llm_unexpected_error", error_type=type(exc).__name__)
+            result = {"status": "llm_error", "message": "The AI service could not complete this request. Please try again shortly.", "error": "unexpected_llm_error", "trace": []}
+        finally:
+            metrics = state.get("metrics", {})
+            metrics["execution_status"] = "failed" if result.get("status") == "llm_error" else "completed"
+            metrics["total_duration_ms"] = round((time.perf_counter() - request_started) * 1000, 2)
+            record_trace(session_id, "llm_request_metrics", **metrics)
+        if result.get("status") == "llm_error":
+            result["metrics"] = state.get("metrics", {})
+            return result
         return {
             "status": "completed",
             "message": result.get("response", ""),
@@ -258,5 +409,6 @@ class LLMOrchestratorAgent:
             "tool_results": result.get("tool_results", []),
             "pending_action": result.get("pending_action"),
             "trace": [],
+            "metrics": state.get("metrics", {}),
         }
 
