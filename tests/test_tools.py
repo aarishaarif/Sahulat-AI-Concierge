@@ -86,6 +86,7 @@ class ToolTests(unittest.TestCase):
 
     def test_booking_requires_confirmation_and_validates_relationships(self):
         self.assertFalse(self._create(confirmed=False)["success"])
+        self.assertEqual(self._create(customer_id="CAPP999999")["error"], "unknown_customer")
         wrong_service = self.services[self.services["service_id"] != self.service["service_id"]].iloc[0]["service_id"]
         result = self._create(service_id=wrong_service)
         self.assertFalse(result["success"])
@@ -108,6 +109,23 @@ class ToolTests(unittest.TestCase):
         cancelled = cancel_booking(booking, self.customer_id, True, self.db_path, "test-session", cancellation["data"]["action_id"])
         self.assertTrue(cancelled["success"])
         self.assertFalse(cancel_booking(booking, self.customer_id, True, self.db_path)["success"])
+
+    def test_orphaned_historical_booking_cannot_cancel_or_charge(self):
+        from app.tools import _open_database
+
+        connection = _open_database(self.db_path)
+        try:
+            connection.execute(
+                "INSERT INTO app_bookings (booking_id, customer_id, provider_id, service_id, area, scheduled_date, slot, status, quoted_price_pkr, booked_at, channel) VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?)",
+                ("BORPHAN001", "CAPP000004", self.provider["provider_id"], self.service["service_id"], self.area, self.date, self.slot, int(self.service["min_price_pkr"]), "2026-01-01T00:00:00", "historical"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        cancelled = cancel_booking("BORPHAN001", "CAPP000004", True, self.db_path)
+        charged = simulate_wallet_charge("BORPHAN001", "CAPP000004", 1, True, db_path=self.db_path)
+        self.assertEqual(cancelled["error"], "historical_booking_read_only")
+        self.assertEqual(charged["error"], "historical_booking_read_only")
 
     def test_policy_is_faq_grounded_and_handles_unknown(self):
         policy = retrieve_policy("refund payment method")

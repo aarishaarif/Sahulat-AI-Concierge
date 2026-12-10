@@ -1,12 +1,48 @@
-# Architecture
+# Sahulat AI Concierge — Final Architecture
 
-The diagram reflects the two real execution paths in the repository:
+This diagram reflects the implemented runtime. Groq is the configured primary provider; Gemini is optional and fallback is disabled in the current deployment configuration.
 
-1. The Streamlit UI calls deterministic tools directly for customer access, service search, provider details, availability, booking, payment, and cancellation.
-2. The AI Concierge uses `LLMOrchestratorAgent` in `app/llm_graph.py`: the configured provider performs structured intent classification, LangGraph invokes the specialist node, and the selected provider may call only allow-listed search, availability, policy, or prepare-confirmation tools. `app/llm_runtime.py` caches clients and controls optional bounded fallback between Groq and Gemini.
+```mermaid
+flowchart LR
+    C[Customer browser] --> CP[Customer Portal\nStreamlit]
+    A[Admin browser] --> AD[Admin Dashboard\nStreamlit]
 
-In both paths, SQLite-backed deterministic guardrails remain the commit boundary. The model cannot directly create a booking, cancel a booking, or charge a payment.
+    CP --> AUTH[Supabase Auth\nemail verification + sessions]
+    AD --> AUTH
+    AUTH --> AZ[Server-side authorization\ncustomer ownership + admin role]
 
-![Sahulat architecture](ARCHITECTURE.png)
+    CP --> ORCH[LangGraph orchestrator\nintent classification → specialist → response]
+    ORCH --> RT[Provider-neutral LLM runtime\ntimeouts · circuit state · bounded recovery]
+    RT --> G[Groq\nprimary provider]
+    RT -. optional, disabled fallback .-> GE[Gemini\noptional provider]
+    ORCH --> SP[Home Services specialist]
+    ORCH --> HA[Health Appointments specialist]
+    ORCH --> PS[Policy & Support specialist]
+    SP --> TOOLS[Allow-listed Python tools]
+    HA --> TOOLS
+    PS --> TOOLS
 
-Source: [ARCHITECTURE.svg](ARCHITECTURE.svg). Primary implementation references: `streamlit_app.py`, `app/llm_graph.py`, `app/llm_runtime.py`, `app/llm_config.py`, `app/orchestrator.py`, `app/specialist_agents.py`, `app/tools.py`, `app/guardrails.py`, and `app/tracing.py`.
+    TOOLS --> DATA[Pandas + read-only reference datasets\nproviders · services · availability · FAQ]
+    TOOLS --> GUARD[Deterministic guardrails\nconfirmation · ownership · quote · spend · safety]
+    GUARD --> DB[(Supabase PostgreSQL\ncustomers · bookings · payments · roles)]
+    AZ --> DB
+    AD --> DB
+    DB --> LIFE[Booking lifecycle\nPending → Confirmed → Completed\nRejected / Cancelled terminal paths]
+    DB --> AUDIT[Admin audit logs]
+    ORCH --> TRACE[Sanitized execution tracing\nAgent Activity panel]
+    AD --> AUDIT
+
+    LOCAL[SQLite compatibility\nlocal tests / rollback only] -.-> TOOLS
+```
+
+![Sahulat final architecture](ARCHITECTURE.png)
+
+Rendered artifact: [PNG](ARCHITECTURE.png).
+
+## Runtime boundaries
+
+- Supabase Auth establishes identity; `app_user_roles` authorizes administrators server-side.
+- The AI runtime may classify intent and call allow-listed read/prepare tools, but it cannot directly commit bookings, cancellations, status changes, or payments.
+- Deterministic tools and PostgreSQL transactions remain the commit boundary.
+- Historical orphaned bookings are retained and marked read-only; they cannot authorize payments or lifecycle mutations.
+- SQLite is retained for local tests and rollback compatibility, not as the production deployment backend.

@@ -1,104 +1,236 @@
 # Sahulat AI Concierge
 
-Sahulat is a data-backed, safety-conscious service concierge for home services, health appointments, and policy support. It combines a Streamlit customer experience with provider-neutral LangGraph routing, restricted specialist tools, SQLite persistence, and deterministic confirmation guardrails.
+Sahulat is a portfolio-ready AI service concierge for home services, health appointments, and policy support. The platform combines a Streamlit customer portal, protected admin operations, LangGraph orchestration, Groq structured tool calling, Supabase Auth, and PostgreSQL-backed deterministic guardrails.
 
-## Problem and solution
+The project began as a hackathon data-and-agent prototype and was hardened through ten upgrade chunks into a secure service-management platform. Historical datasets and evaluation evidence are preserved.
 
-Customers often have to search across disconnected providers, repeat information, and navigate unclear booking and cancellation rules. Sahulat gives them one calm interface to discover real providers, check availability, ask FAQ-grounded questions, and complete guarded bookings.
+## Implemented platform
 
-## Implemented features
+- LangGraph routing across Home Services, Health Appointments, and Policy & Support specialists.
+- Groq-primary structured intent classification, dynamic allow-listed tool calling, bounded memory, follow-ups, topic switching, and Roman Urdu support.
+- Optional Gemini integration; disabled as a fallback in the current Groq-only deployment.
+- Customer registration, Supabase email/password authentication, verification, profile completion, password reset, refresh, and logout.
+- Customer portal for discovery, availability, explicit booking confirmation, My Bookings, simulated payments, and cancellation.
+- Protected Admin Dashboard with live KPIs, booking management, customers, providers, simulated payments, agent activity, audit logs, and settings.
+- Booking lifecycle: `Pending → Confirmed → Completed`, with `Rejected` and `Cancelled` terminal paths.
+- Supabase PostgreSQL persistence, versioned migrations, row-level policies, atomic status changes, slot conflict protection, and audit records.
+- Deterministic guardrails for confirmation, ownership, provider/service relationships, prices, spending limits, duplicate payments, unsafe requests, and historical orphan protection.
+- Sanitized JSONL tracing for provider, latency, tool-call, failure, fallback, and admin-access metadata.
 
-- Home and health service discovery from the supplied CSV data pack.
-- Provider, area, price, rating, and availability lookup without fabricated records.
-- Guided booking, review, explicit confirmation, cancellation, and simulated payment.
-- Customer registration with optional email/phone and duplicate detection.
-- Session context for area/language and conversation memory for the deterministic orchestrator.
-- Groq-primary intent classification and LangGraph specialist tool calling, with optional Gemini or hybrid routing.
-- Home Services, Health Appointments, and Policy & Support specialists.
-- Ownership validation, provider/service relationship checks, quote checks, spend limits, duplicate-payment protection, and prompt-injection/privacy refusal.
-- Sanitized JSONL execution tracing and an in-app Agent Activity panel.
-- Persistent chat input with bounded multi-turn context, topic switching, Roman Urdu follow-ups, provider fallback, and a New Chat reset.
+The model never receives direct commit authority. Deterministic tools and PostgreSQL transactions remain the final commit boundary.
 
-## Technology and architecture
+## Architecture
 
-Python, Streamlit, Pandas, SQLite, LangGraph, LangChain Core, `langchain-groq`, `langchain-google-genai`, Pydantic, and the supplied CSV/XLSX/JSON data pack. The actual architecture is documented in [docs/diagrams/ARCHITECTURE.md](docs/diagrams/ARCHITECTURE.md).
+\`\`\`text
+Customer/Admin browser
+        │
+        ▼
+Streamlit portals ── Supabase Auth ── server-side ownership/admin checks
+        │
+        ▼
+LangGraph orchestrator ── provider-neutral runtime ── Groq primary
+        │                                      └──── Gemini optional
+        ├── Home Services specialist
+        ├── Health Appointments specialist
+        └── Policy & Support specialist
+                         │
+                         ▼
+                 allow-listed Python tools
+                         │
+          Pandas datasets + deterministic guardrails
+                         │
+                         ▼
+              Supabase PostgreSQL + audit logs
+\`\`\`
 
-The live AI path is:
+See the [Mermaid architecture source](docs/diagrams/ARCHITECTURE.md) and [PNG diagram](docs/diagrams/ARCHITECTURE.png).
 
-`Customer → Streamlit → selected provider structured intent → LangGraph → specialist → allow-listed tool → deterministic backend/guardrail → selected provider response`
+## Technology stack
 
-The original deterministic `OrchestratorAgent` remains available for regression evaluation and is the source of truth for business rules. Gemini never receives direct commit authority for booking, cancellation, or payment.
+Python, Streamlit, LangGraph, LangChain Core, Groq, optional Gemini, Pydantic, Pandas, Supabase Auth, PostgreSQL via psycopg 3, SQLite compatibility, unittest, Streamlit AppTest, and the supplied CSV/XLSX/JSON/Markdown data pack.
 
-## Repository layout
+## Repository structure
 
-```text
+\`\`\`text
 streamlit_app.py                 Streamlit entry point
-app/                             agents, tools, guardrails, LLM graph, tracing
-Sahulat_Data_Pack/               supplied clean and messy datasets
-tests/                           deterministic and Streamlit AppTest coverage
-scripts/                         smoke, evaluation, trace, and asset generators
-evaluation/results.json          isolated 10-scenario evaluation output
-docs/                            reports, diagrams, reference notes, presentation material
-logs/TRACE_SAMPLE.jsonl          genuine sanitized trace sample
-docs/reference/                  customer access, data notes, and guardrail notes
-```
+app/                             Auth, agents, tools, graph, DB, tracing
+Sahulat_Data_Pack/               Supplied clean and messy datasets
+supabase/migrations/             Versioned PostgreSQL migrations 0001–0005
+scripts/                         Backup, migration, provisioning, evaluation, smoke tools
+tests/                           Regression, AppTest, guardrail, auth, and DB tests
+evaluation/                      Deterministic evaluation output
+docs/diagrams/                   Mermaid source and PNG architecture render
+docs/database/                   Schema reference and migration notes
+docs/reference/                  Access, data, and guardrail notes
+docs/reports/                    Historical chunks and final release reports
+logs/TRACE_SAMPLE.jsonl          Sanitized tracked trace sample
+.backups/                        Local verified backups; ignored by Git
+\`\`\`
 
-The root-level planning and source notes are retained because their provenance is uncertain and they document the supplied task context. Generated Python caches are excluded from submission.
+## Installation
 
-## Installation and configuration
-
-```bash
+\`\`\`bash
+git clone <repository-url>
+cd sahulat-concierge
 python -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate                 # Windows: .venv\\Scripts\\activate
 pip install -r requirements.txt
 cp .env.example .env
-```
-
-The recommended mode is Groq-only. Set `GROQ_API_KEY` and optionally `GROQ_MODEL` in the local, ignored `.env` file. `openai/gpt-oss-20b` is the default because Groq documents it for tool use and structured outputs. Gemini-only mode uses `GOOGLE_API_KEY`; hybrid mode uses explicit `INTENT_PROVIDER`, `CHAT_PROVIDER`, `SPECIALIST_PROVIDER`, and optional `FALLBACK_PROVIDER`. All provider keys are also supported as Streamlit Cloud Secrets with the same names. See `.env.example` for the complete configuration and timeout/retry controls.
-
-## Run the application
-
-```bash
 streamlit run streamlit_app.py
-```
+\`\`\`
 
-Customer ID access is a simplified hackathon demonstration mechanism, not production authentication. It does not provide passwords, OTP, ownership proof, or email verification.
+Leave `DB_BACKEND=sqlite` for local development. Production uses `DB_BACKEND=postgres` with the existing Supabase project. The normal customer runtime does not require `SUPABASE_SERVICE_ROLE_KEY`.
 
-## Test and evaluation
+## Deployment configuration
 
-```bash
-pytest -q
-python scripts/smoke_test.py
-python scripts/run_submission_evaluation.py
-```
+Recommended Streamlit Cloud settings:
 
-The current deterministic regression suite reports 41 passed and 1 skipped optional LangChain-runtime test, including home/health/Roman Urdu follow-up context, topic switching, chat-input persistence, and bounded conversation-history coverage. The isolated submission evaluation passes 10/10 scenarios (100%): routing to all three specialists, missing information, unconfirmed booking, confirmed booking, spending-limit rejection, ownership-protected cancellation, Roman Urdu routing, and unsafe-request refusal. See [evaluation/results.json](evaluation/results.json) and [docs/reports/EVALUATION_REPORT.md](docs/reports/EVALUATION_REPORT.md).
+\`\`\`dotenv
+LLM_PROVIDER=groq
+INTENT_PROVIDER=groq
+CHAT_PROVIDER=groq
+SPECIALIST_PROVIDER=groq
+FALLBACK_PROVIDER=
+GROQ_MODEL=openai/gpt-oss-20b
+DB_BACKEND=postgres
+\`\`\`
 
-Run `python scripts/verify_llm_providers.py` for bounded live checks of basic chat, structured output, and tool-call generation. This script reports provider availability without printing credentials. The deterministic suite and mocked provider-mode tests are separate from live API results. Current live verification is documented in [docs/reports/PLATFORM_UPGRADE_CHUNK2.md](docs/reports/PLATFORM_UPGRADE_CHUNK2.md).
+Supported Streamlit Secrets:
 
-## Security and guardrails
+| Secret | Purpose |
+|---|---|
+| `GROQ_API_KEY` | Primary provider credential |
+| `GROQ_MODEL` | Groq model |
+| `DATABASE_URL` | TLS PostgreSQL connection string |
+| `SUPABASE_URL` | Existing project URL |
+| `SUPABASE_PUBLISHABLE_KEY` | Customer Auth client key |
+| `APP_BASE_URL` | Deployment URL used for redirect configuration |
+| `LLM_TIMEOUT_SECONDS` | Per-provider timeout |
+| `LLM_OVERALL_TIMEOUT_SECONDS` | Whole-request deadline |
+| `LLM_MAX_RETRIES` | Bounded retry count |
+| `LLM_MAX_TOOL_ROUNDS` | Specialist tool-call bound |
+| `DB_CONNECT_TIMEOUT_SECONDS` | DB connection timeout |
+| `GOOGLE_API_KEY` / `GEMINI_MODEL` | Optional Gemini capability only |
 
-- `.env` and local databases are ignored; `.env.example` contains placeholders only.
-- Supplied CSV files are read-only. App-created state is persisted in SQLite.
-- Sensitive actions require an exact pending action, session match, payload match, and explicit confirmation.
-- Booking ownership, availability, quote bounds, spending limits, and duplicate payments are enforced by deterministic tools.
-- Trace records redact message content, PII-like values, credentials, and long strings; hidden model reasoning is not displayed.
-- Payments are simulated and never move real money.
+Use TOML in Streamlit Cloud:
 
-## Documentation and disclosure
+\`\`\`toml
+LLM_PROVIDER = "groq"
+INTENT_PROVIDER = "groq"
+CHAT_PROVIDER = "groq"
+SPECIALIST_PROVIDER = "groq"
+FALLBACK_PROVIDER = ""
+GROQ_API_KEY = "<stored-secret>"
+GROQ_MODEL = "openai/gpt-oss-20b"
+DB_BACKEND = "postgres"
+DATABASE_URL = "<stored-tls-connection-string>"
+SUPABASE_URL = "https://<project>.supabase.co"
+SUPABASE_PUBLISHABLE_KEY = "<stored-publishable-key>"
+APP_BASE_URL = "https://<streamlit-app>.streamlit.app"
+\`\`\`
 
-- [One-page synopsis](docs/reports/SYNOPSIS.md)
-- [Evaluation report](docs/reports/EVALUATION_REPORT.md)
-- [Final audit](docs/reports/FINAL_AUDIT.md)
-- [Presentation content](docs/presentation/PRESENTATION_CONTENT.md)
-- [Demo script](docs/presentation/DEMO_SCRIPT.md)
-- [Viva preparation](docs/presentation/VIVA_PREPARATION.md)
-- [Customer access notes](docs/reference/CUSTOMER_ACCESS.md)
+Never commit real credentials, backups, databases, or runtime logs. Do not add the service-role key to the customer deployment.
+
+## Supabase configuration
+
+Use the existing project; do not reset or recreate its database. In **Authentication → URL Configuration** set:
+
+- **Site URL:** `https://<streamlit-app>.streamlit.app`
+- **Redirect URLs:** the exact deployed URL and `http://localhost:8501` for local testing.
+- Add an exact custom HTTPS domain only when one is actually deployed.
+
+The app exchanges the Supabase PKCE `code` query parameter through its existing callback handler. Keep email verification enabled and preserve the existing two-emails-per-hour limit. Do not use wildcard redirects.
+
+### First administrator
+
+Admin registration is never public. In a trusted operator environment:
+
+\`\`\`bash
+export SUPABASE_URL="https://<project>.supabase.co"
+export SUPABASE_SERVICE_ROLE_KEY="<operator-only-secret>"
+python scripts/provision_admin.py --user-id <verified-supabase-auth-uuid>
+\`\`\`
+
+Create and verify the account normally, obtain its UUID through trusted tooling, then run the script. Never expose the service-role key to Streamlit, GitHub, logs, or browsers.
+
+## Database operations
+
+Migrations are under `supabase/migrations/` and are never applied automatically. Migration 0005 is already applied. Before any future production migration, create and verify a permanent backup, run a dry-run, obtain explicit approval, apply through the operator script, and re-run lifecycle verification. Local backups in `.backups/` are preserved and ignored by Git.
+
+## Testing and evaluation
+
+\`\`\`bash
+./.venv/bin/python -m unittest discover -s tests -t .
+./.venv/bin/python scripts/run_submission_evaluation.py
+./.venv/bin/python scripts/run_postgres_integration.py
+./.venv/bin/python scripts/verify_llm_providers.py
+./.venv/bin/python -m py_compile app/*.py scripts/*.py tests/*.py streamlit_app.py
+git diff --check
+\`\`\`
+
+Latest verified results:
+
+- **68 automated regression tests passed.**
+- **10/10 deterministic evaluation scenarios passed.** This measures deterministic routing and guardrails, not general LLM accuracy.
+- Isolated PostgreSQL lifecycle, concurrency, payment, authorization, audit, and temporary-schema isolation checks passed.
+- Live Groq basic, structured-output, tool-call, and all three specialist-agent checks passed in controlled runs.
+- Healthcare parser recovery and sequential multi-turn follow-up passed.
+- Production counts remained unchanged during isolated integration testing.
+
+Historical hackathon results remain separate in [EVALUATION_REPORT.md](docs/reports/EVALUATION_REPORT.md).
+
+## Security and known limitations
+
+- Supabase Auth identity and `app_user_roles` are checked server-side.
+- Customer ownership, exact confirmations, quote bounds, spending limits, slot conflicts, and lifecycle transitions are enforced deterministically.
+- Historical orphaned bookings are labeled read-only and cannot authorize payments or lifecycle mutations.
+- Payments are simulated only.
+- Backups, `.env`, databases, caches, and runtime logs are ignored by Git; the tracked trace sample is sanitized.
+- Gemini is optional and disabled as fallback in the current deployment.
+- Auth email delivery still follows the two-emails-per-hour limit.
+- Three historical bookings reference missing application customer profiles. They are preserved and restricted; future customer-relationship redesign is required before stronger relational constraints.
+- Browser screenshot capture was unavailable during the final audit; use the manual checklist for release evidence.
+
+## Manual deployment smoke test
+
+1. Load the deployed URL and verify the customer landing page.
+2. Register one disposable verified customer without repeated email requests.
+3. Sign in, complete the profile, search a service, and inspect availability.
+4. Prepare and explicitly confirm a booking; verify `Pending`.
+5. Verify simulated payment confirmation, quote limits, and ownership.
+6. Refresh My Bookings and confirm status visibility.
+7. Sign in as an approved admin; verify live KPIs and booking records.
+8. Review sanitized Agent Activity and audit rows.
+9. Verify a normal customer cannot direct-navigate into admin operations.
+10. Log out and verify protected pages are inaccessible.
+11. Check desktop, tablet, and mobile layouts.
+
+## Future enhancements — not implemented
+
+Provider Dashboard, provider onboarding, custom SMTP, Google Sign-In, email/SMS notifications, realtime booking updates, real payments/refunds, RAG/Qdrant, additional AI agents, and customer relationship schema redesign.
+
+## GitHub merge and rollback
+
+No commit, push, merge, or redeploy is performed automatically. After review:
+
+\`\`\`bash
+git status
+git diff --check
+git add README.md docs app scripts tests .env.example .gitignore
+git commit -m "Prepare final Sahulat platform release"
+git push origin <feature-branch>
+gh pr create --base main --head <feature-branch> --title "Prepare final Sahulat platform release"
+\`\`\`
+
+Merge only after CI, review, secret scanning, and deployment smoke checks pass. Roll back the app by redeploying the previous approved Git commit in Streamlit Cloud. Never reset the database; database rollback requires a separately approved, verified backup procedure.
+
+## Final documentation
+
+- [Documentation index](docs/README.md)
+- [Chunk 9 audit](docs/reports/PLATFORM_UPGRADE_CHUNK9.md)
+- [Chunk 10 completion report](docs/reports/PLATFORM_UPGRADE_CHUNK10.md)
+- [Final architecture](docs/diagrams/ARCHITECTURE.md)
+- [Database reference](docs/database/README.md)
+- [Customer access](docs/reference/CUSTOMER_ACCESS.md)
+- [Guardrails](docs/reference/GUARDRAILS.md)
 - [Data notes](docs/reference/DATA_NOTES.md)
-- [Guardrail notes](docs/reference/GUARDRAILS.md)
-
-AI coding assistance was used for implementation refinement, repository documentation, test orchestration, and audit preparation. All claims in the submission documents are based on inspected source code or executed local tests; live Gemini and browser verification are explicitly distinguished.
-
-## Current limitations and future work
-
-Production authentication, deployment configuration, token-level streaming, and a real payment provider are outside this platform chunk. Future work should add secure identity, role-based authorization, deployment secrets management, model evaluation with a healthy Gemini account, and accessibility/browser automation testing.

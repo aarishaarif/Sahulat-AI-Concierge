@@ -1,7 +1,8 @@
 """Safe, data-backed tools used by future Sahulat agents.
 
 The supplied CSV files and FAQ are read-only. New bookings, cancellation
-overrides, and simulated payments are stored in SQLite so the tools have a
+overrides, and simulated payments are stored through the configured persistence
+adapter so the tools have a
 small persistence boundary ready for the application layer.
 """
 
@@ -17,6 +18,8 @@ from typing import Any
 import pandas as pd
 
 from app.config import DATA_DIR, PROJECT_ROOT
+from app.database import DatabaseConnection, is_integrity_error, open_database
+from app.authz import AuthorizationError, assign_customer_role, link_new_customer, require_customer, valid_user_id
 from app.data_loader import load_clean_datasets
 from app.guardrails import (
     DEFAULT_SESSION_SPEND_LIMIT_PKR,
@@ -69,12 +72,10 @@ def _valid_slot(value: Any) -> bool:
         return False
 
 
-def _open_database(db_path: str | Path | None) -> sqlite3.Connection:
-    path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
-    if path != Path(":memory:"):
-        path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
-    connection.row_factory = sqlite3.Row
+def _open_database(db_path: str | Path | None) -> DatabaseConnection:
+    connection = open_database(db_path)
+    if connection.backend != "sqlite":
+        return connection
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS app_bookings (
@@ -113,10 +114,15 @@ def _open_database(db_path: str | Path | None) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS booking_status_overrides (
             booking_id TEXT PRIMARY KEY,
             status TEXT NOT NULL,
+            rejection_reason TEXT,
             updated_at TEXT NOT NULL
         )
         """
     )
+    if connection.backend == "sqlite":
+        columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(booking_status_overrides)").fetchall()}
+        if "rejection_reason" not in columns:
+            connection.execute("ALTER TABLE booking_status_overrides ADD COLUMN rejection_reason TEXT")
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS simulated_payments (
@@ -158,7 +164,25 @@ def _open_database(db_path: str | Path | None) -> sqlite3.Connection:
     return connection
 
 
-def _next_id(connection: sqlite3.Connection, table: str, prefix: str, column: str) -> str:
+def _authorize_customer(connection: DatabaseConnection, customer_id: str, auth_user_id: str | None) -> dict[str, Any] | None:
+    try:
+        require_customer(connection, auth_user_id, customer_id)
+        return None
+    except AuthorizationError as exc:
+        return _result(False, str(exc), error="authorization_required")
+
+
+def _next_id(connection: DatabaseConnection, table: str, prefix: str, column: str) -> str:
+    if connection.backend == "postgres":
+        sequences = {
+            "CAPP": "app_customer_id_seq",
+            "BAPP": "app_booking_id_seq",
+            "TAPP": "simulated_payment_id_seq",
+        }
+        sequence = sequences.get(prefix)
+        if sequence:
+            row = connection.execute("SELECT nextval(?::regclass) AS value", (sequence,)).fetchone()
+            return f"{prefix}{int(row['value']):06d}"
     row = connection.execute(
         f"SELECT {column} FROM {table} WHERE {column} LIKE ? ORDER BY {column} DESC LIMIT 1",
         (f"{prefix}%",),
@@ -220,6 +244,26 @@ def _customer_exists(
     ).fetchone() is not None
 
 
+def _booking_customer_exists(
+    datasets: dict[str, pd.DataFrame],
+    customer_id: str,
+    connection: DatabaseConnection,
+) -> bool:
+    """Recognize only current application or reference customer records."""
+
+    if customer_id in set(datasets["customers"]["customer_id"]):
+        return True
+    if connection.backend == "postgres":
+        return bool(connection.execute(
+            "SELECT 1 FROM app_customers WHERE customer_id = ? "
+            "UNION ALL SELECT 1 FROM reference_customers WHERE customer_id = ? LIMIT 1",
+            (customer_id, customer_id),
+        ).fetchone())
+    return bool(connection.execute(
+        "SELECT 1 FROM app_customers WHERE customer_id = ?", (customer_id,)
+    ).fetchone())
+
+
 @traced_tool("register_customer")
 def register_customer(
     full_name: str,
@@ -229,8 +273,9 @@ def register_customer(
     city: str = "Karachi",
     preferred_language: str = "English",
     db_path: str | Path | None = None,
+    auth_user_id: str | None = None,
 ) -> dict[str, Any]:
-    """Register a minimal new customer in SQLite without changing the CSV."""
+    """Register a customer profile and optionally link it to Supabase Auth."""
 
     full_name = _clean_text(full_name)
     area = _clean_text(area)
@@ -260,6 +305,12 @@ def register_customer(
 
     connection = _open_database(db_path)
     try:
+        if connection.backend == "postgres":
+            column = connection.execute(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'app_customers' AND column_name = 'auth_user_id'"
+            ).fetchone()
+            if not column or not auth_user_id:
+                return _result(False, "Secure account linking is not available until authentication setup is complete.", error="authentication_schema_required")
         duplicate = None
         duplicate_field = None
         if email_normalized:
@@ -277,15 +328,18 @@ def register_customer(
         if duplicate:
             return _result(False, f"A registered customer with that {duplicate_field} already exists.", error="duplicate_customer")
         customer_id = _next_id(connection, "app_customers", "CAPP", "customer_id")
-        connection.execute(
-            """INSERT INTO app_customers
+        customer_columns = """INSERT INTO app_customers
                (customer_id, full_name, email, phone, email_normalized,
                 phone_normalized, area, city, preferred_language, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (customer_id, full_name, email or None, phone or None, email_normalized, phone_normalized, area, city, preferred_language, datetime.now().isoformat(timespec="seconds")),
-        )
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+        connection.execute(customer_columns, (customer_id, full_name, email or None, phone or None, email_normalized, phone_normalized, area, city, preferred_language, datetime.now().isoformat(timespec="seconds")))
+        if connection.backend == "postgres":
+            link_new_customer(connection, str(auth_user_id), customer_id)
+            assign_customer_role(connection, str(auth_user_id))
         connection.commit()
-    except sqlite3.IntegrityError as exc:
+    except Exception as exc:
+        if not is_integrity_error(exc):
+            raise
         connection.rollback()
         error_text = str(exc).lower()
         if "phone_normalized" in error_text:
@@ -433,6 +487,20 @@ def _current_status(connection: sqlite3.Connection, booking: dict[str, Any]) -> 
     return override["status"] if override else booking["status"]
 
 
+def _current_rejection_reason(connection: DatabaseConnection, booking: dict[str, Any]) -> str | None:
+    if connection.backend == "postgres":
+        column = connection.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = 'booking_status_overrides' AND column_name = 'rejection_reason'"
+        ).fetchone()
+        if not column:
+            return None
+    row = connection.execute(
+        "SELECT rejection_reason FROM booking_status_overrides WHERE booking_id = ?", (booking["booking_id"],)
+    ).fetchone()
+    return (row["rejection_reason"] if row else None) or None
+
+
 @traced_tool("create_booking")
 def create_booking(
     customer_id: str,
@@ -447,6 +515,7 @@ def create_booking(
     channel: str = "AI Assistant",
     session_id: str = "default",
     confirmation_id: str | None = None,
+    auth_user_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a new booking only after independent validation and confirmation."""
 
@@ -482,11 +551,14 @@ def create_booking(
 
     connection = _open_database(db_path)
     try:
-        if not _customer_exists(datasets, customer_id, connection):
+        denied = _authorize_customer(connection, customer_id, auth_user_id)
+        if denied:
+            return denied
+        if not _booking_customer_exists(datasets, customer_id, connection):
             return _result(False, "The customer was not found in the supplied or registered customer records.", error="unknown_customer")
         conflict = connection.execute(
             """SELECT 1 FROM app_bookings
-               WHERE provider_id = ? AND scheduled_date = ? AND slot = ? AND status != 'Cancelled'""",
+               WHERE provider_id = ? AND scheduled_date = ? AND slot = ? AND status NOT IN ('Cancelled', 'Rejected')""",
             (provider_id, date, slot),
         ).fetchone()
         source_conflict = datasets["bookings"][
@@ -516,8 +588,15 @@ def create_booking(
                VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?)""",
             (booking_id, customer_id, provider_id, service_id, area, date, slot, price, datetime.now().isoformat(timespec="seconds"), channel),
         )
+        # The PostgreSQL partial unique index is the final concurrent-slot
+        # guard; the preflight query above remains a fast user-facing check.
         consume_confirmed_action(connection, confirmation_id)
         connection.commit()
+    except Exception as exc:
+        if is_integrity_error(exc):
+            connection.rollback()
+            return _result(False, "That provider slot is already booked.", error="booking_conflict")
+        raise
     finally:
         connection.close()
 
@@ -532,6 +611,7 @@ def cancel_booking(
     db_path: str | Path | None = None,
     session_id: str = "default",
     confirmation_id: str | None = None,
+    auth_user_id: str | None = None,
 ) -> dict[str, Any]:
     """Cancel an owned booking after confirmation without editing source CSVs."""
 
@@ -543,9 +623,14 @@ def cancel_booking(
     datasets = load_clean_datasets()
     connection = _open_database(db_path)
     try:
+        denied = _authorize_customer(connection, customer_id, auth_user_id)
+        if denied:
+            return denied
         booking = _find_booking(connection, datasets, booking_id)
         if booking is None:
             return _result(False, "The booking was not found.", error="unknown_booking")
+        if not _booking_customer_exists(datasets, str(booking["customer_id"]), connection):
+            return _result(False, "This historical booking has no current customer profile and is read-only.", error="historical_booking_read_only")
         if booking["customer_id"] != customer_id:
             return _result(False, "The booking does not belong to this customer.", error="ownership_verification_failed")
         status = _current_status(connection, booking)
@@ -556,10 +641,25 @@ def cancel_booking(
         confirmation_payload = {"booking_id": booking_id, "customer_id": customer_id}
         if confirmation_id is None or not validate_confirmed_action(connection, session_id, confirmation_id, "cancel_booking", confirmation_payload):
             return _result(False, "A matching, immediately preceding explicit cancellation confirmation is required.", error="confirmation_required")
-        connection.execute(
-            "INSERT OR REPLACE INTO booking_status_overrides (booking_id, status, updated_at) VALUES (?, 'Cancelled', ?)",
-            (booking_id, datetime.now().isoformat(timespec="seconds")),
-        )
+        app_booking = connection.execute("SELECT booking_id FROM app_bookings WHERE booking_id = ?", (booking_id,)).fetchone()
+        if not app_booking:
+            return _result(False, "Historical source bookings cannot be mutated from the customer portal.", error="historical_booking_read_only")
+        connection.execute("UPDATE app_bookings SET status = 'Cancelled' WHERE booking_id = ?", (booking_id,))
+        if connection.backend == "postgres" and not connection.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = 'booking_status_overrides' AND column_name = 'rejection_reason'"
+        ).fetchone():
+            connection.execute(
+                "INSERT INTO booking_status_overrides (booking_id, status, updated_at) VALUES (?, 'Cancelled', ?) "
+                "ON CONFLICT(booking_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
+                (booking_id, datetime.now().isoformat(timespec="seconds")),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO booking_status_overrides (booking_id, status, rejection_reason, updated_at) VALUES (?, 'Cancelled', NULL, ?) "
+                "ON CONFLICT(booking_id) DO UPDATE SET status = excluded.status, rejection_reason = NULL, updated_at = excluded.updated_at",
+                (booking_id, datetime.now().isoformat(timespec="seconds")),
+            )
         consume_confirmed_action(connection, confirmation_id)
         connection.commit()
     finally:
@@ -567,7 +667,7 @@ def cancel_booking(
     return _result(True, "Booking cancelled successfully.", data={"booking_id": booking_id, "status": "Cancelled"})
 
 
-def retrieve_booking_history(customer_id: str, db_path: str | Path | None = None) -> dict[str, Any]:
+def retrieve_booking_history(customer_id: str, db_path: str | Path | None = None, auth_user_id: str | None = None) -> dict[str, Any]:
     """Return owned history, keeping source records separate from app records."""
 
     customer_id = _clean_text(customer_id)
@@ -576,6 +676,9 @@ def retrieve_booking_history(customer_id: str, db_path: str | Path | None = None
     datasets = load_clean_datasets()
     connection = _open_database(db_path)
     try:
+        denied = _authorize_customer(connection, customer_id, auth_user_id)
+        if denied:
+            return denied
         if not _customer_exists(datasets, customer_id, connection):
             return _result(False, "The customer was not found in the supplied or registered customer records.", error="unknown_customer")
         app_rows = connection.execute(
@@ -583,12 +686,18 @@ def retrieve_booking_history(customer_id: str, db_path: str | Path | None = None
             (customer_id,),
         ).fetchall()
         source_rows = datasets["bookings"][datasets["bookings"]["customer_id"] == customer_id]
-        app_bookings = [{**dict(row), "origin": "app_created"} for row in app_rows]
+        app_bookings = []
+        for row in app_rows:
+            booking = {**dict(row), "origin": "app_created"}
+            booking["status"] = _current_status(connection, booking)
+            booking["rejection_reason"] = _current_rejection_reason(connection, booking)
+            app_bookings.append(booking)
         source_bookings = []
         for _, row in source_rows.iterrows():
             booking = _source_booking(datasets, row["booking_id"])
             booking["origin"] = "source_historical"
             booking["status"] = _current_status(connection, booking)
+            booking["rejection_reason"] = _current_rejection_reason(connection, booking)
             source_bookings.append(booking)
     finally:
         connection.close()
@@ -605,13 +714,16 @@ def retrieve_booking_history(customer_id: str, db_path: str | Path | None = None
     )
 
 
-def retrieve_simulated_payments(customer_id: str, db_path: str | Path | None = None) -> dict[str, Any]:
+def retrieve_simulated_payments(customer_id: str, db_path: str | Path | None = None, auth_user_id: str | None = None) -> dict[str, Any]:
     """Return only simulated payments belonging to the requesting customer."""
 
     customer_id = _clean_text(customer_id)
     datasets = load_clean_datasets()
     connection = _open_database(db_path)
     try:
+        denied = _authorize_customer(connection, customer_id, auth_user_id)
+        if denied:
+            return denied
         if not customer_id or not _customer_exists(datasets, customer_id, connection):
             return _result(False, "The customer was not found in the supplied or registered customer records.", error="unknown_customer")
         rows = connection.execute(
@@ -623,7 +735,7 @@ def retrieve_simulated_payments(customer_id: str, db_path: str | Path | None = N
     return _result(True, "Simulated payment history retrieved.", data={"payments": [dict(row) for row in rows]})
 
 
-def save_session_context(session_id: str, context: dict[str, Any], db_path: str | Path | None = None) -> dict[str, Any]:
+def save_session_context(session_id: str, context: dict[str, Any], db_path: str | Path | None = None, auth_user_id: str | None = None) -> dict[str, Any]:
     """Persist only allow-listed, non-sensitive conversation context."""
 
     session_id = _clean_text(session_id)
@@ -640,6 +752,9 @@ def save_session_context(session_id: str, context: dict[str, Any], db_path: str 
     }
     connection = _open_database(db_path)
     try:
+        if connection.backend == "postgres":
+            if not valid_user_id(auth_user_id):
+                return _result(False, "A verified authenticated session is required.", error="authorization_required")
         existing = connection.execute(
             "SELECT area, preferred_language FROM session_context WHERE session_id = ?", (session_id,)
         ).fetchone()
@@ -647,22 +762,32 @@ def save_session_context(session_id: str, context: dict[str, Any], db_path: str 
         preferred_language = safe_context.get(
             "preferred_language", existing["preferred_language"] if existing else None
         )
-        connection.execute(
-            """INSERT INTO session_context (session_id, area, preferred_language, updated_at)
-               VALUES (?, ?, ?, ?)
+        if connection.backend == "postgres":
+            connection.execute(
+            """INSERT INTO session_context (session_id, auth_user_id, area, preferred_language, updated_at)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(session_id) DO UPDATE SET
                  area = excluded.area,
                  preferred_language = excluded.preferred_language,
+                 auth_user_id = excluded.auth_user_id,
                  updated_at = excluded.updated_at""",
-            (session_id, area, preferred_language, datetime.now().isoformat(timespec="seconds")),
-        )
+            (session_id, auth_user_id, area, preferred_language, datetime.now().isoformat(timespec="seconds")))
+        else:
+            connection.execute(
+                """INSERT INTO session_context (session_id, area, preferred_language, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                     area = excluded.area,
+                     preferred_language = excluded.preferred_language,
+                     updated_at = excluded.updated_at""",
+                (session_id, area, preferred_language, datetime.now().isoformat(timespec="seconds")))
         connection.commit()
     finally:
         connection.close()
     return _result(True, "Safe session context saved.", data={"session_id": session_id, "context": {key: value for key, value in {"area": area, "preferred_language": preferred_language}.items() if value is not None}})
 
 
-def retrieve_session_context(session_id: str, db_path: str | Path | None = None) -> dict[str, Any]:
+def retrieve_session_context(session_id: str, db_path: str | Path | None = None, auth_user_id: str | None = None) -> dict[str, Any]:
     """Retrieve the allow-listed context for one session."""
 
     session_id = _clean_text(session_id)
@@ -670,9 +795,14 @@ def retrieve_session_context(session_id: str, db_path: str | Path | None = None)
         return _result(False, "Session ID is required.", error="missing_session")
     connection = _open_database(db_path)
     try:
-        row = connection.execute(
-            "SELECT area, preferred_language FROM session_context WHERE session_id = ?", (session_id,)
-        ).fetchone()
+        if connection.backend == "postgres" and not valid_user_id(auth_user_id):
+            return _result(False, "A verified authenticated session is required.", error="authorization_required")
+        query = "SELECT area, preferred_language FROM session_context WHERE session_id = ?"
+        params = (session_id,)
+        if connection.backend == "postgres":
+            query += " AND auth_user_id = ?"
+            params = (session_id, auth_user_id)
+        row = connection.execute(query, params).fetchone()
     finally:
         connection.close()
     context = dict(row) if row else {}
@@ -720,6 +850,7 @@ def simulate_wallet_charge(
     db_path: str | Path | None = None,
     method: str = "Sahulat Wallet",
     confirmation_id: str | None = None,
+    auth_user_id: str | None = None,
 ) -> dict[str, Any]:
     """Record a simulated wallet charge after all independent checks pass."""
 
@@ -739,13 +870,19 @@ def simulate_wallet_charge(
     datasets = load_clean_datasets()
     connection = _open_database(db_path)
     try:
+        denied = _authorize_customer(connection, customer_id, auth_user_id)
+        if denied:
+            return denied
         booking = _find_booking(connection, datasets, booking_id)
         if booking is None:
             return _result(False, "The booking was not found.", error="unknown_booking")
+        if not _booking_customer_exists(datasets, str(booking["customer_id"]), connection):
+            return _result(False, "This historical booking has no current customer profile and cannot authorize a payment.", error="historical_booking_read_only")
         if booking["customer_id"] != customer_id:
             return _result(False, "The booking does not belong to this customer.", error="ownership_verification_failed")
-        if _current_status(connection, booking) == "Cancelled":
-            return _result(False, "A cancelled booking cannot be charged.", error="booking_cancelled")
+        current_status = _current_status(connection, booking)
+        if current_status in {"Cancelled", "Rejected"}:
+            return _result(False, f"A {current_status.lower()} booking cannot be charged.", error="booking_not_chargeable")
         if amount > int(booking["quoted_price_pkr"]):
             return _result(False, "The simulated charge cannot exceed the confirmed quote.", error="amount_above_quote")
         existing = connection.execute("SELECT 1 FROM simulated_payments WHERE booking_id = ?", (booking_id,)).fetchone()
@@ -759,15 +896,29 @@ def simulate_wallet_charge(
         }
         if confirmation_id is None or not validate_confirmed_action(connection, session_id, confirmation_id, "simulate_wallet_charge", confirmation_payload):
             return _result(False, "A matching, immediately preceding explicit payment confirmation is required.", error="confirmation_required")
-        spent_row = connection.execute("SELECT total_spent_pkr FROM session_spend WHERE session_id = ?", (session_id,)).fetchone()
-        spent = int(spent_row[0]) if spent_row else 0
+        connection.execute(
+            "INSERT INTO session_spend (session_id, total_spent_pkr) VALUES (?, 0) "
+            "ON CONFLICT(session_id) DO NOTHING",
+            (session_id,),
+        )
+        spend_sql = "SELECT total_spent_pkr FROM session_spend WHERE session_id = ?"
+        if connection.backend == "postgres":
+            spend_sql += " FOR UPDATE"
+        spent_row = connection.execute(spend_sql, (session_id,)).fetchone()
+        spent = int(spent_row["total_spent_pkr"]) if spent_row else 0
         if spent + amount > limit:
             return _result(False, "The session spending limit would be exceeded.", error="spend_limit_exceeded")
         payment_id = _next_id(connection, "simulated_payments", "TAPP", "payment_id")
-        connection.execute(
-            "INSERT INTO simulated_payments (payment_id, booking_id, customer_id, amount_pkr, method, paid_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (payment_id, booking_id, customer_id, amount, method, datetime.now().isoformat(timespec="seconds")),
-        )
+        try:
+            connection.execute(
+                "INSERT INTO simulated_payments (payment_id, booking_id, customer_id, amount_pkr, method, paid_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (payment_id, booking_id, customer_id, amount, method, datetime.now().isoformat(timespec="seconds")),
+            )
+        except Exception as exc:
+            if is_integrity_error(exc):
+                connection.rollback()
+                return _result(False, "This booking already has a simulated payment.", error="duplicate_payment")
+            raise
         connection.execute(
             "INSERT INTO session_spend (session_id, total_spent_pkr) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET total_spent_pkr = excluded.total_spent_pkr",
             (session_id, spent + amount),

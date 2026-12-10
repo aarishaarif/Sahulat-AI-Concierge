@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from app.llm_config import LLMConfig, LLMConfigurationError, load_llm_config
 from app.llm_graph import _classify_node
-from app.llm_runtime import clear_provider_circuits
+from app.llm_runtime import clear_provider_circuits, mark_provider_failure, provider_order
 
 
 class ProviderConfigTests(unittest.TestCase):
@@ -73,6 +73,45 @@ class ProviderConfigTests(unittest.TestCase):
             result = _classify_node(state, config)
         self.assertEqual(result["specialist"], "policy_support")
         self.assertEqual(result["metrics"]["fallback_events"], 1)
+
+    def test_open_primary_circuit_uses_available_fallback(self):
+        config = LLMConfig(
+            api_key="groq", model="primary", provider="hybrid",
+            intent_provider="groq", chat_provider="groq", specialist_provider="groq",
+            fallback_provider="gemini", groq_api_key="groq", gemini_api_key="gemini",
+            groq_model="primary", gemini_model="secondary",
+        )
+        clear_provider_circuits()
+        mark_provider_failure("groq")
+        try:
+            self.assertEqual(provider_order(config, "groq"), ["gemini"])
+        finally:
+            clear_provider_circuits()
+
+    def test_health_parser_failure_uses_bounded_safe_route_recovery(self):
+        try:
+            from langchain_core.exceptions import OutputParserException
+        except ImportError:
+            self.skipTest("optional LangChain runtime is not installed")
+
+        class BrokenStructuredModel:
+            def with_structured_output(self, *_args, **_kwargs):
+                return self
+
+            def invoke(self, _messages):
+                raise OutputParserException("malformed structured response")
+
+        config = LLMConfig(
+            api_key="groq", model="primary", provider="groq",
+            intent_provider="groq", chat_provider="groq", specialist_provider="groq",
+            groq_api_key="groq", groq_model="primary",
+        )
+        state = {"message": "I need a GP appointment in Clifton", "session_id": "health-parser-recovery", "conversation_history": [], "metrics": {}}
+        clear_provider_circuits()
+        with patch("app.llm_graph._make_llm", return_value=BrokenStructuredModel()):
+            result = _classify_node(state, config)
+        self.assertEqual(result["specialist"], "health_appointments")
+        self.assertEqual(result["metrics"]["structured_recovery_events"], 1)
 
 
 if __name__ == "__main__":

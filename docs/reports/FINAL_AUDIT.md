@@ -17,7 +17,7 @@ Removed only confirmed generated caches: `__pycache__/`, `app/__pycache__/`, `sc
 - Removed: root `TRACE_SAMPLE.jsonl`, root `EVALUATION_REPORT.md`.
 - Relocated: `CUSTOMER_ACCESS.md`, `DATA_NOTES.md`, `GUARDRAILS.md` → `docs/reference/`.
 - Added: `scripts/run_submission_evaluation.py`, `scripts/capture_trace_sample.py`, `scripts/generate_submission_assets.py`.
-- Added reports: `docs/reports/SYNOPSIS.md`, `SYNOPSIS.pdf`, `EVALUATION_REPORT.md`, `EVALUATION_REPORT.pdf`, `TRACE_SAMPLE.md`, this audit.
+- Added reports: `docs/reports/SYNOPSIS.md`, `EVALUATION_REPORT.md`, `TRACE_SAMPLE.md`, this audit. PDF exports existed at that historical checkpoint and were later removed as redundant during final Chunk 10 cleanup.
 - Added reference notes under `docs/reference/` for customer access, dataset notes, and guardrails.
 - Added diagrams: `docs/diagrams/ARCHITECTURE.md`, `.svg`, `.png`.
 - Added presentation material under `docs/presentation/`.
@@ -28,7 +28,7 @@ Removed only confirmed generated caches: `__pycache__/`, `app/__pycache__/`, `sc
 - `pytest -q`: **41 passed, 1 skipped**; the skipped test requires the optional `langchain_core` runtime.
 - `python scripts/run_submission_evaluation.py`: **10/10 passed (100%)**.
 - `python scripts/smoke_test.py`: verified all clean datasets load without printing row values.
-- PDF validation: both PDFs open as one-page A4 PDF files.
+- PDF validation: both historical PDF exports opened as one-page A4 files before final cleanup.
 - Architecture assets: SVG and 1400×900 PNG generated from the actual source architecture.
 - Python compilation and AppTest route checks passed.
 
@@ -56,6 +56,10 @@ streamlit run streamlit_app.py
 - [x] Source, datasets, tests, guardrails, and persistent records preserved.
 - [x] README and judge-facing documents generated.
 - [x] Architecture SVG/PNG generated.
+
+## Subsequent documentation deduplication
+
+The later Chunk 10 cleanup retained the editable Mermaid/Markdown architecture source and PNG render, and removed the redundant SVG export. The historical statement above records the assets that existed when this audit was written; the current repository structure is documented in the Chunk 10 completion report.
 - [x] Evaluation JSON generated from isolated real logic.
 - [x] Sanitized trace sample generated.
 - [ ] Verify live Gemini with a valid local key and available model/quota.

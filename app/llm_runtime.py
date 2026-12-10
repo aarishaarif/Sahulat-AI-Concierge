@@ -49,9 +49,9 @@ def make_chat_model(config: LLMConfig, provider: str):
 
 
 def provider_order(config: LLMConfig, preferred: str) -> list[str]:
-    """Return primary then at most one configured fallback, respecting the circuit."""
+    """Return available primary then at most one configured fallback."""
 
-    providers = [preferred]
+    providers = [preferred] if circuit_allows(preferred) else []
     fallback = config.fallback_provider
     if fallback and fallback != preferred and circuit_allows(fallback):
         providers.append(fallback)
